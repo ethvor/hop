@@ -566,7 +566,8 @@ pub fn cmd_cp(cfg: &HopConfig, src: &str, dst: &str, direct_only: bool) -> Resul
                 ssh_cmd.push_str(&format!(" -p {p}"));
             }
             if let Some(key) = dev.expanded_identity_file() {
-                ssh_cmd.push_str(&format!(" -i {key} -o IdentitiesOnly=yes"));
+                let escaped_key = key.replace('\'', "'\\''");
+                ssh_cmd.push_str(&format!(" -i '{escaped_key}' -o IdentitiesOnly=yes"));
             }
             let effective_host = if let Some(cf_host) = parse_cloudflare_host(&final_step.host) {
                 let cf_bin = find_cloudflared_bin()
@@ -604,9 +605,19 @@ pub fn cmd_wake(cfg: &HopConfig, alias: &str) -> Result<()> {
         .context("device has no `wol_mac` configured in devices.toml")?;
 
     if let Some(relay_alias) = &dev.wol_via {
+        let hex_only: String = mac
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .collect();
+        if hex_only.len() != 12
+            || !mac
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '-')
+        {
+            bail!("invalid MAC address '{mac}' for device '{alias}'");
+        }
         let remote_py = format!(
-            "python3 -c 'import socket; m=bytes.fromhex({:?}.replace(\":\",\"\").replace(\"-\",\"\")); s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); s.sendto(b\"\\xff\"*6+m*16,(\"255.255.255.255\",9))'",
-            mac
+            "python3 -c 'import socket; m=bytes.fromhex(\"{hex_only}\"); s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); s.sendto(b\"\\xff\"*6+m*16,(\"255.255.255.255\",9))'"
         );
         cmd_run(cfg, relay_alias, &[remote_py], false)?;
         println!("Sent Wake-on-LAN packet to {alias} ({mac}) via {relay_alias}");

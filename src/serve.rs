@@ -1496,6 +1496,11 @@ fn inspect_tailscale(cfg: &HopConfig) -> TailscaleSnapshot {
                         .collect();
                 }
 
+                let self_tailnet_domain: Option<String> = snap
+                    .self_dns
+                    .as_deref()
+                    .and_then(|dns| dns.split_once('.').map(|(_, rest)| rest.to_ascii_lowercase()));
+
                 for node in status.peers.values() {
                     let full_dns = clean_dns(&node.dns_name);
                     if full_dns.ends_with(".mullvad.ts.net") {
@@ -1527,6 +1532,8 @@ fn inspect_tailscale(cfg: &HopConfig) -> TailscaleSnapshot {
                         &full_dns,
                         &node.host_name,
                         &node.tailscale_ips,
+                        self_tailnet_domain.as_deref(),
+                        node.sharee_node,
                     );
 
                     snap.peers.push(RawTailscalePeer {
@@ -2168,15 +2175,22 @@ fn is_peer_trusted(
     full_dns: &str,
     host_name: &str,
     ips: &[String],
+    self_tailnet_domain: Option<&str>,
+    is_sharee_node: bool,
 ) -> bool {
-    if trusted_ids.contains(&short_name.to_ascii_lowercase()) {
+    let full_lower = full_dns.to_ascii_lowercase();
+    let same_tailnet = !is_sharee_node
+        && self_tailnet_domain
+            .is_some_and(|dom| !full_lower.is_empty() && full_lower.ends_with(&format!(".{dom}")));
+
+    if same_tailnet && trusted_ids.contains(&short_name.to_ascii_lowercase()) {
         return true;
     }
-    if !full_dns.is_empty() && trusted_ids.contains(&full_dns.to_ascii_lowercase()) {
+    if !full_lower.is_empty() && trusted_ids.contains(&full_lower) {
         return true;
     }
     let hn = host_name.trim().to_ascii_lowercase();
-    if !hn.is_empty() && hn != "localhost" && trusted_ids.contains(&hn) {
+    if same_tailnet && !hn.is_empty() && hn != "localhost" && trusted_ids.contains(&hn) {
         return true;
     }
     for ip in ips {
