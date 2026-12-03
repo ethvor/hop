@@ -4,6 +4,7 @@ mod config;
 mod connect;
 mod graph;
 mod hopnet;
+mod mesh;
 mod serve;
 mod ui;
 
@@ -118,6 +119,68 @@ enum Commands {
     Wake { device: String },
     /// Run a configured dual-boot/power target (e.g. `hop boot <device> <target>`)
     Boot { device: String, target: String },
+    /// Manage the zero-trust inner WireGuard pairwise-PSK mesh (`inner` tier devices only)
+    Mesh {
+        #[command(subcommand)]
+        action: MeshAction,
+    },
+    /// Inspect and pin verified Ed25519 SSH host keys into ~/.ssh/known_hosts
+    Keys {
+        #[command(subcommand)]
+        action: KeysAction,
+    },
+    /// Audit zero-trust security posture (PQ KEX, pinned host keys, inner/outer tiers, pairwise PSKs)
+    #[command(alias = "security")]
+    Doctor,
+}
+
+#[derive(Subcommand)]
+enum MeshAction {
+    /// Generate this device's WireGuard keypair under ~/.config/hop/mesh/ (0600)
+    Init {
+        /// Inner mesh IP address to suggest for devices.toml (e.g. 10.99.0.2)
+        #[arg(long)]
+        ip: Option<String>,
+        /// Regenerate the local private key even if one already exists
+        #[arg(long)]
+        force: bool,
+    },
+    /// Generate a unique offline 256-bit pairwise PresharedKey for an inner-tier peer
+    Psk {
+        /// Inner-tier peer alias (outer nodes are rejected)
+        peer: String,
+        /// Replace an existing pairwise PSK with a fresh random 256-bit key
+        #[arg(long)]
+        rotate: bool,
+        /// Print the generated base64 PSK to stdout for direct offline transfer
+        #[arg(long)]
+        print: bool,
+    },
+    /// Import a pairwise 256-bit PresharedKey for an inner-tier peer from stdin (never CLI argv)
+    ImportPsk {
+        /// Inner-tier peer alias (outer nodes are rejected)
+        peer: String,
+    },
+    /// Render standard WireGuard wg-quick config (0600) for all PSK-paired inner peers (fails closed if any PSK is missing)
+    Render {
+        /// Optional output path (defaults to ~/.config/hop/mesh/<interface>.conf)
+        #[arg(long)]
+        out: Option<String>,
+    },
+    /// Show inner PSK mesh posture, live WireGuard handshakes, and excluded outer-tier nodes
+    Status,
+}
+
+#[derive(Subcommand)]
+enum KeysAction {
+    /// Scan and pin Ed25519 SSH host keys into ~/.ssh/known_hosts (refuses to overwrite changed keys without --replace)
+    Pin {
+        /// Optional device alias (omitting pins all configured devices)
+        device: Option<String>,
+        /// Explicitly allow replacing an existing changed Ed25519 host key
+        #[arg(long)]
+        replace: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -392,6 +455,23 @@ fn main() -> Result<()> {
         },
         Commands::Wake { device } => connect::cmd_wake(&cfg, &device)?,
         Commands::Boot { device, target } => connect::cmd_boot(&cfg, &device, &target)?,
+        Commands::Mesh { action } => match action {
+            MeshAction::Init { ip, force } => mesh::cmd_mesh_init(&cfg, ip.as_deref(), force)?,
+            MeshAction::Psk {
+                peer,
+                rotate,
+                print,
+            } => mesh::cmd_mesh_psk(&cfg, &peer, rotate, print)?,
+            MeshAction::ImportPsk { peer } => mesh::cmd_mesh_import_psk(&cfg, &peer)?,
+            MeshAction::Render { out } => mesh::cmd_mesh_render(&cfg, out.as_deref())?,
+            MeshAction::Status => mesh::cmd_mesh_status(&cfg, cli.json)?,
+        },
+        Commands::Keys { action } => match action {
+            KeysAction::Pin { device, replace } => {
+                mesh::cmd_keys_pin(&cfg, device.as_deref(), replace)?
+            }
+        },
+        Commands::Doctor => mesh::cmd_doctor(&cfg, cli.json)?,
     }
     Ok(())
 }

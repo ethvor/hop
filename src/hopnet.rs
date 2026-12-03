@@ -14,8 +14,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    HopConfig, cache_dir, classify_host_transport, direct_routes_path, ensure_parent,
-    ingress_state_path,
+    HopConfig, cache_dir, classify_host_transport, classify_host_transport_with_cfg,
+    direct_routes_path, ensure_parent, ingress_state_path,
 };
 use crate::connect::{build_ssh_command_with_flags, select_route};
 use crate::graph::{load_graph_cache, measure_tcp_rtt, ranked_acyclic_routes};
@@ -198,10 +198,11 @@ pub fn cmd_net(cfg: &HopConfig, fleet: bool, as_json: bool) -> Result<()> {
 
     let mut route_display: BTreeMap<String, (String, Option<f64>)> = BTreeMap::new();
     for (alias, dev) in &cfg.devices {
+        let is_self = alias == &self_label;
         let mut trans: Vec<String> = dev
-            .hosts
+            .effective_hosts(cfg, is_self)
             .iter()
-            .map(|h| classify_host_transport(h).to_string())
+            .map(|h| classify_host_transport_with_cfg(cfg, h).to_string())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -209,7 +210,7 @@ pub fn cmd_net(cfg: &HopConfig, fleet: bool, as_json: bool) -> Result<()> {
             trans.push("none".to_string());
         }
 
-        let best = if alias == &self_label {
+        let best = if is_self {
             None
         } else {
             graph.as_ref().and_then(|g| {
@@ -219,23 +220,26 @@ pub fn cmd_net(cfg: &HopConfig, fleet: bool, as_json: bool) -> Result<()> {
             })
         };
 
-        let best_route = if alias == &self_label {
+        let best_route = if is_self {
             route_display.insert(alias.clone(), ("this device".to_string(), None));
             Some("local".to_string())
         } else if let Some(ref r) = best {
-            route_display.insert(alias.clone(), (r.compact_path(), Some(r.total_rtt_ms)));
+            route_display.insert(
+                alias.clone(),
+                (r.compact_path_with_cfg(cfg), Some(r.total_rtt_ms)),
+            );
             Some(r.summary())
         } else {
             None
         };
 
-        let is_trusted = dev.trusted.unwrap_or(false) || alias == &self_label;
+        let is_trusted = dev.is_inner(is_self);
         let is_relay = dev.relay.unwrap_or(false);
         let role = match (is_trusted, is_relay) {
-            (true, true) => "trusted + relay",
-            (true, false) => "trusted",
-            (false, true) => "one-way relay",
-            (false, false) => "untrusted",
+            (true, true) => "inner + relay",
+            (true, false) => "inner",
+            (false, true) => "outer relay",
+            (false, false) => "outer",
         }
         .to_string();
 
@@ -243,14 +247,14 @@ pub fn cmd_net(cfg: &HopConfig, fleet: bool, as_json: bool) -> Result<()> {
             alias: alias.clone(),
             role,
             transports: trans,
-            hosts: dev.hosts.clone(),
+            hosts: dev.effective_hosts(cfg, is_self),
             best_route,
             description: dev.description.clone(),
         };
 
         if is_trusted {
             trusted_devices.push(view);
-        } else if is_relay {
+        } else {
             relays.push(view);
         }
     }
@@ -320,21 +324,27 @@ pub fn cmd_net(cfg: &HopConfig, fleet: bool, as_json: bool) -> Result<()> {
     st.header("hopnet", Some(&subtitle));
 
     let mut meta = format!(
-        "exposure: {}   max hops: {}",
+        "exposure: {}   max hops: {}   kex: {}   mesh: {}",
         report.transports.join(", "),
-        report.max_hops
+        report.max_hops,
+        cfg.security.kex_policy,
+        if cfg.security.require_inner_mesh {
+            "inner-required"
+        } else {
+            "staged"
+        }
     );
     if !report.bind_ips.is_empty() {
         meta.push_str(&format!("   bind: {}", report.bind_ips.join(", ")));
     }
     println!("  {}", st.dim(&meta));
 
-    // Unified aligned Devices table: local first, then trusted, then outbound relays
+    // Unified aligned Devices table: local first, then inner, then outer nodes/relays
     let mut ordered_trusted: Vec<&HopnetDeviceView> = report.trusted_devices.iter().collect();
     ordered_trusted.sort_by_key(|d| {
         let rank = if d.alias == report.self_device {
             0
-        } else if d.role == "trusted + relay" {
+        } else if d.role == "inner + relay" {
             1
         } else {
             2
@@ -343,14 +353,15 @@ pub fn cmd_net(cfg: &HopConfig, fleet: bool, as_json: bool) -> Result<()> {
     });
 
     st.section(&format!(
-        "Devices ({})",
-        report.trusted_devices.len() + report.relays.len()
+        "Devices ({} inner, {} outer)",
+        report.trusted_devices.len(),
+        report.relays.len()
     ));
     let mut dev_tbl = Table::new(
         2,
         &[
             ("DEVICE", Align::Left),
-            ("ROLE", Align::Left),
+            ("TIER", Align::Left),
             ("VIA", Align::Left),
             ("ROUTE", Align::Left),
             ("RTT", Align::Right),
@@ -374,11 +385,11 @@ pub fn cmd_net(cfg: &HopConfig, fleet: bool, as_json: bool) -> Result<()> {
             st.bold(&d.alias)
         };
         let role = if is_self {
-            st.green("local")
-        } else if d.role == "trusted + relay" {
-            st.cyan("trusted+relay")
+            st.green("inner (local)")
+        } else if d.role == "inner + relay" {
+            st.cyan("inner+relay")
         } else {
-            "trusted".to_string()
+            st.green("inner")
         };
         let via = fmt_transports(&d.transports);
         let (route, rtt) = match route_display.get(&d.alias) {
@@ -390,7 +401,11 @@ pub fn cmd_net(cfg: &HopConfig, fleet: bool, as_json: bool) -> Result<()> {
     }
     for r in &report.relays {
         let name = st.bold(&r.alias);
-        let role = st.yellow("outbound");
+        let role = if r.role == "outer relay" {
+            st.yellow("outer relay")
+        } else {
+            st.yellow("outer")
+        };
         let via = fmt_transports(&r.transports);
         let (route, rtt) = match route_display.get(&r.alias) {
             Some((p, Some(ms))) => (p.clone(), st.rtt(*ms)),
@@ -404,12 +419,12 @@ pub fn cmd_net(cfg: &HopConfig, fleet: bool, as_json: bool) -> Result<()> {
     if !report.trusted_peers.is_empty() {
         let peers: Vec<String> = report.trusted_peers.iter().map(|p| st.dim(p)).collect();
         println!();
-        st.wrapped_labeled(2, &st.dim("Other trusted:"), &peers, ", ");
+        st.wrapped_labeled(2, &st.dim("Other inner peers:"), &peers, ", ");
     }
     if !report.relays.is_empty() {
         st.note(
             2,
-            "Outbound relays are jump-only (blocked from dev servers).",
+            "Outer nodes are excluded from the inner PSK mesh and blocked from private dev servers.",
         );
     }
 
@@ -1413,7 +1428,7 @@ fn build_heartbeat_payload(
                     .next()
             })
         };
-        let is_trusted = dev.trusted.unwrap_or(false) || alias == &self_label;
+        let is_trusted = dev.is_inner(alias == &self_label);
         let is_relay = dev.relay.unwrap_or(false);
         let transports: Vec<&str> = dev
             .hosts

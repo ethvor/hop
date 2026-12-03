@@ -51,15 +51,15 @@ pub fn cmd_devices(cfg: &HopConfig, check: bool, as_json: bool) -> Result<()> {
                 .filter(|e| e.to == *alias)
                 .min_by(|a, b| a.rtt_ms.total_cmp(&b.rtt_ms));
             let role = if alias == &self_label {
-                st.green("local")
-            } else if dev.trusted.unwrap_or(false) && dev.relay.unwrap_or(false) {
-                st.cyan("trusted+relay")
-            } else if dev.trusted.unwrap_or(false) {
-                "trusted".to_string()
+                st.green("inner (local)")
+            } else if dev.is_inner(false) && dev.relay.unwrap_or(false) {
+                st.cyan("inner+relay")
+            } else if dev.is_inner(false) {
+                st.green("inner")
             } else if dev.relay.unwrap_or(false) {
-                st.yellow("outbound")
+                st.yellow("outer relay")
             } else {
-                st.dim("-")
+                st.yellow("outer")
             };
             let notes = dev
                 .description
@@ -130,18 +130,18 @@ pub fn cmd_devices(cfg: &HopConfig, check: bool, as_json: bool) -> Result<()> {
             st.bold(alias)
         };
         let role = if is_self {
-            st.green("local")
-        } else if dev.trusted.unwrap_or(false) && dev.relay.unwrap_or(false) {
-            st.cyan("trusted+relay")
-        } else if dev.trusted.unwrap_or(false) {
-            "trusted".to_string()
+            st.green("inner (local)")
+        } else if dev.is_inner(false) && dev.relay.unwrap_or(false) {
+            st.cyan("inner+relay")
+        } else if dev.is_inner(false) {
+            st.green("inner")
         } else if dev.relay.unwrap_or(false) {
-            st.yellow("outbound")
+            st.yellow("outer relay")
         } else {
-            st.dim("-")
+            st.yellow("outer")
         };
         let hosts = dev
-            .hosts
+            .effective_hosts(cfg, is_self)
             .iter()
             .map(|h| short_host(h))
             .collect::<Vec<_>>()
@@ -238,11 +238,21 @@ pub fn cmd_probe(cfg: &HopConfig, local_only: bool, as_json: bool) -> Result<()>
     for (alias, best, alts) in rows_data {
         match best {
             Some(b) => {
-                let mut row = vec![st.bold(&alias), b.compact_path(), st.rtt(b.total_rtt_ms)];
+                let mut row = vec![
+                    st.bold(&alias),
+                    b.compact_path_with_cfg(cfg),
+                    st.rtt(b.total_rtt_ms),
+                ];
                 if any_alts {
                     let alt_str = alts
                         .iter()
-                        .map(|r| format!("{} ({:.0}ms)", r.compact_path(), r.total_rtt_ms))
+                        .map(|r| {
+                            format!(
+                                "{} ({:.0}ms)",
+                                r.compact_path_with_cfg(cfg),
+                                r.total_rtt_ms
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     row.push(st.dim(&alt_str));
@@ -262,11 +272,56 @@ pub fn cmd_probe(cfg: &HopConfig, local_only: bool, as_json: bool) -> Result<()>
     Ok(())
 }
 
+/// Validates that every step in a cached multi-hop route is still permitted under the current local config
+/// (prevents stale cache or untrusted relay graphs from substituting hosts or bypassing inner-mesh rules).
+fn route_is_permitted(cfg: &HopConfig, target_alias: &str, route: &Route) -> bool {
+    if route.steps.is_empty() || route.target != target_alias {
+        return false;
+    }
+    let self_lbl = cfg.self_label();
+    let allowed_relays = cfg.relay_aliases_for(target_alias);
+    for (idx, step) in route.steps.iter().enumerate() {
+        let Some(dev) = cfg.devices.get(&step.alias) else {
+            return false;
+        };
+        let is_last = idx + 1 == route.steps.len();
+        if is_last {
+            if step.alias != target_alias {
+                return false;
+            }
+        } else {
+            // Intermediate hop must still be a permitted relay
+            if !dev.relay.unwrap_or(false) && !allowed_relays.iter().any(|r| r == &step.alias) {
+                return false;
+            }
+        }
+        let allowed_hosts = dev.effective_hosts(cfg, step.alias == self_lbl);
+        if !allowed_hosts.iter().any(|h| h == &step.host) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Selects the fastest reachable acyclic route (1, 2, or 3 hops).
 /// Automatically prefers 2-hop or 3-hop if it beats 1-hop latency OR if all 1-hop routes fail.
+/// When `security.require_inner_mesh = true` and target is `inner`, strictly fails closed to `mesh_ip`.
 pub fn select_route(cfg: &HopConfig, alias: &str, direct_only: bool) -> Result<Route> {
     let dev = lookup(cfg, alias)?;
-    let direct_hits = probe_device_hosts(dev, DIRECT_TIMEOUT);
+    let is_self = alias == cfg.self_label();
+    let is_inner = dev.is_inner(is_self);
+    let effective_hosts = dev.effective_hosts(cfg, is_self);
+
+    if is_inner && cfg.security.require_inner_mesh {
+        if effective_hosts.is_empty() {
+            bail!(
+                "security.require_inner_mesh is enabled, but inner device '{alias}' has no valid literal `mesh_ip` configured in devices.toml"
+            );
+        }
+        crate::mesh::verify_inner_mesh_active(cfg, alias)?;
+    }
+
+    let direct_hits = probe_device_hosts(cfg, dev, is_self, DIRECT_TIMEOUT);
     let direct_route = direct_hits.first().map(|(host, rtt)| Route {
         target: alias.to_string(),
         steps: vec![RouteStep {
@@ -277,11 +332,20 @@ pub fn select_route(cfg: &HopConfig, alias: &str, direct_only: bool) -> Result<R
         total_rtt_ms: *rtt,
     });
 
+    if is_inner && cfg.security.require_inner_mesh {
+        return direct_route.with_context(|| {
+            format!(
+                "inner PSK mesh to '{alias}' ({}) is unreachable and security.require_inner_mesh=true refuses outer fallback (run `hop mesh status`)",
+                effective_hosts.join(", ")
+            )
+        });
+    }
+
     if direct_only {
         return direct_route.with_context(|| {
             format!(
                 "all direct hosts unreachable for '{alias}': {}",
-                dev.hosts.join(", ")
+                effective_hosts.join(", ")
             )
         });
     }
@@ -292,13 +356,20 @@ pub fn select_route(cfg: &HopConfig, alias: &str, direct_only: bool) -> Result<R
         let candidates = ranked_acyclic_routes(&cache, &cache.self_node, alias, max_hops);
         let multihop: Vec<Route> = candidates
             .into_iter()
-            .filter(|r| r.hop_count() >= 2)
+            .filter(|r| r.hop_count() >= 2 && route_is_permitted(cfg, alias, r))
             .collect();
 
         for cand in multihop.into_iter().take(2) {
             let worth_trying = match &direct_route {
                 None => true,
-                Some(d) => cand.total_rtt_ms + MULTIHOP_SPEEDUP_MARGIN_MS < d.total_rtt_ms,
+                Some(d) => {
+                    // Never downgrade an active inner WireGuard mesh route to an outer multi-hop relay
+                    if is_inner && dev.clean_mesh_ip() == Some(d.steps[0].host.as_str()) {
+                        false
+                    } else {
+                        cand.total_rtt_ms + MULTIHOP_SPEEDUP_MARGIN_MS < d.total_rtt_ms
+                    }
+                }
             };
             if worth_trying && verify_multihop_route(cfg, &cand) {
                 return Ok(cand);
@@ -365,9 +436,10 @@ fn race_live_two_hop(
         let t_dev = target_dev.clone();
 
         handles.push(thread::spawn(move || {
-            let r_hits = probe_device_hosts(&relay_dev, Duration::from_millis(700));
+            let r_hits = probe_device_hosts(&cfg_clone, &relay_dev, false, Duration::from_millis(700));
             let (r_host, r_rtt) = r_hits.first()?.clone();
-            for t_host in &t_dev.hosts {
+            let target_hosts = t_dev.effective_hosts(&cfg_clone, false);
+            for t_host in &target_hosts {
                 let start = Instant::now();
                 let cand = Route {
                     target: t_alias.clone(),
@@ -422,7 +494,24 @@ pub fn cmd_ssh(
         let target = dev.target_spec(host);
 
         if use_mosh && command_exists("mosh") {
+            let is_inner = dev.is_inner(alias == cfg.self_label());
+            let mut ssh_parts = vec!["ssh".to_string()];
+            ssh_parts.extend(cfg.security.ssh_security_args(dev, is_inner)?);
+            if let Some(p) = dev.port {
+                ssh_parts.push("-p".to_string());
+                ssh_parts.push(p.to_string());
+            }
+            if let Some(key) = dev.expanded_identity_file() {
+                ssh_parts.push("-i".to_string());
+                ssh_parts.push(key);
+            }
+            let ssh_cmd = ssh_parts
+                .iter()
+                .map(|a| sh_quote(a))
+                .collect::<Vec<_>>()
+                .join(" ");
             let mut cmd = Command::new("mosh");
+            cmd.arg(format!("--ssh={ssh_cmd}"));
             cmd.arg(&target);
             if dev.tmux.unwrap_or(false) && !no_tmux {
                 cmd.args(["--", "tmux", "new", "-As", "hop"]);
@@ -431,7 +520,8 @@ pub fn cmd_ssh(
         }
 
         if !raw_ssh
-            && dev.use_et.unwrap_or(true)
+            && cfg.security.allow_legacy_et
+            && dev.use_et.unwrap_or(false)
             && command_exists("et")
             && measure_tcp_rtt(host, 2022, Duration::from_millis(350)).is_some()
         {
@@ -543,44 +633,147 @@ pub fn cmd_tunnel(
     run_interactive(cmd)
 }
 
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn rsync_quote(s: &str) -> String {
+    // rsync parses --rsh directly: single-quoted tokens escape embedded single quotes by doubling.
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn is_windows_drive_path(spec: &str) -> bool {
+    let bytes = spec.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Builds a nested OpenSSH `ProxyCommand` chain for multi-hop routes so EVERY intermediate relay
+/// enforces its own `[security]` KEX, strict host-key, ForwardAgent=no, IdentitiesOnly, port, and key.
+fn build_proxy_command_chain(cfg: &HopConfig, route: &Route, batch: bool) -> Result<Option<String>> {
+    if route.steps.len() <= 1 {
+        return Ok(None);
+    }
+    let self_lbl = cfg.self_label();
+    let mut prev_proxy: Option<String> = None;
+
+    for step in &route.steps[..route.steps.len() - 1] {
+        let dev = lookup(cfg, &step.alias)?;
+        let is_inner = dev.is_inner(step.alias == self_lbl);
+        let mut args = vec!["ssh".to_string()];
+        args.extend(cfg.security.ssh_security_args(dev, is_inner)?);
+        if batch {
+            args.push("-o".to_string());
+            args.push("BatchMode=yes".to_string());
+            args.push("-o".to_string());
+            args.push("ConnectTimeout=4".to_string());
+        } else {
+            args.push("-o".to_string());
+            args.push("ConnectTimeout=8".to_string());
+        }
+        if let Some(p) = dev.port {
+            args.push("-p".to_string());
+            args.push(p.to_string());
+        }
+        if let Some(key) = dev.expanded_identity_file() {
+            args.push("-i".to_string());
+            args.push(key);
+        }
+        let effective_host = if let Some(cf_host) = parse_cloudflare_host(&step.host) {
+            let cf_bin = find_cloudflared_bin()
+                .context("cloudflared binary required for cf:// relay host")?;
+            args.push("-o".to_string());
+            args.push(format!(
+                "ProxyCommand={} access ssh --hostname {}",
+                sh_quote(&cf_bin),
+                sh_quote(cf_host)
+            ));
+            cf_host.to_string()
+        } else {
+            if let Some(prev) = &prev_proxy {
+                args.push("-o".to_string());
+                args.push(format!("ProxyCommand={prev}"));
+            }
+            step.host.clone()
+        };
+        args.push("-W".to_string());
+        args.push("%h:%p".to_string());
+        args.push(dev.target_spec(&effective_host));
+
+        prev_proxy = Some(
+            args.iter()
+                .map(|a| sh_quote(a))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+
+    Ok(prev_proxy)
+}
+
 pub fn cmd_cp(cfg: &HopConfig, src: &str, dst: &str, direct_only: bool) -> Result<()> {
     let mut ssh_transport: Option<String> = None;
     let batch = !std::io::stdin().is_terminal();
 
     let mut resolve_spec = |spec: &str| -> Result<String> {
-        if let Some((alias, path)) = spec.split_once(':')
-            && let Some(dev) = cfg.devices.get(alias)
+        if !is_windows_drive_path(spec)
+            && !std::path::Path::new(spec).exists()
+            && let Some((alias, path)) = spec.split_once(':')
+            && !alias.contains('/')
+            && !alias.contains('\\')
         {
+            let Some(dev) = cfg.devices.get(alias) else {
+                bail!(
+                    "unknown remote device '{alias}' in copy spec '{spec}' (refusing to bypass hop security policy)"
+                );
+            };
             let route = select_route(cfg, alias, direct_only)?;
             eprintln!("[hop] cp {alias} via {}", route.summary());
             let final_step = route.steps.last().context("empty route")?;
-            let jump_str = build_jump_arg(cfg, &route);
-            let mut ssh_cmd = String::from("ssh -o StrictHostKeyChecking=accept-new");
+            let is_inner = dev.is_inner(alias == cfg.self_label());
+            let mut ssh_parts = vec!["ssh".to_string()];
+            ssh_parts.extend(cfg.security.ssh_security_args(dev, is_inner)?);
             if batch {
-                ssh_cmd.push_str(" -o BatchMode=yes -o ConnectTimeout=5");
-            }
-            if let Some(j) = jump_str {
-                ssh_cmd.push_str(&format!(" -J {j}"));
+                ssh_parts.push("-o".to_string());
+                ssh_parts.push("BatchMode=yes".to_string());
+                ssh_parts.push("-o".to_string());
+                ssh_parts.push("ConnectTimeout=5".to_string());
             }
             if let Some(p) = dev.port {
-                ssh_cmd.push_str(&format!(" -p {p}"));
+                ssh_parts.push("-p".to_string());
+                ssh_parts.push(p.to_string());
             }
             if let Some(key) = dev.expanded_identity_file() {
-                let escaped_key = key.replace('\'', "'\\''");
-                ssh_cmd.push_str(&format!(" -i '{escaped_key}' -o IdentitiesOnly=yes"));
+                ssh_parts.push("-i".to_string());
+                ssh_parts.push(key);
             }
             let effective_host = if let Some(cf_host) = parse_cloudflare_host(&final_step.host) {
                 let cf_bin = find_cloudflared_bin()
                     .context("cloudflared binary required for cf:// host but not found in PATH")?;
-                ssh_cmd.push_str(&format!(
-                    " -o 'ProxyCommand={cf_bin} access ssh --hostname {cf_host}'"
+                ssh_parts.push("-o".to_string());
+                ssh_parts.push(format!(
+                    "ProxyCommand={} access ssh --hostname {}",
+                    sh_quote(&cf_bin),
+                    sh_quote(cf_host)
                 ));
                 cf_host.to_string()
             } else {
+                if let Some(proxy_cmd) = build_proxy_command_chain(cfg, &route, batch)? {
+                    ssh_parts.push("-o".to_string());
+                    ssh_parts.push(format!("ProxyCommand={proxy_cmd}"));
+                }
                 final_step.host.clone()
             };
-            ssh_transport = Some(ssh_cmd);
-            return Ok(format!("{}:{path}", dev.target_spec(&effective_host)));
+            ssh_transport = Some(
+                ssh_parts
+                    .iter()
+                    .map(|a| rsync_quote(a))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            return Ok(dev.rsync_spec(&effective_host, path));
         }
         Ok(spec.to_string())
     };
@@ -645,20 +838,6 @@ pub fn cmd_boot(cfg: &HopConfig, alias: &str, target_os: &str) -> Result<()> {
     cmd_run(cfg, alias, std::slice::from_ref(remote_cmd), false)
 }
 
-fn build_jump_arg(cfg: &HopConfig, route: &Route) -> Option<String> {
-    if route.steps.len() <= 1 {
-        return None;
-    }
-    let hops: Vec<String> = route.steps[..route.steps.len() - 1]
-        .iter()
-        .map(|s| match cfg.devices.get(&s.alias) {
-            Some(dev) => dev.jump_spec(&s.host),
-            None => s.host.clone(),
-        })
-        .collect();
-    Some(hops.join(","))
-}
-
 pub(crate) fn build_ssh_command(
     cfg: &HopConfig,
     route: &Route,
@@ -680,31 +859,36 @@ pub(crate) fn build_ssh_command_with_flags(
     let cf_target = parse_cloudflare_host(&final_step.host);
     let effective_host = cf_target.unwrap_or(&final_step.host);
     let target = target_dev.target_spec(effective_host);
+    let is_inner = target_dev.is_inner(final_step.alias == cfg.self_label());
 
     let mut cmd = Command::new("ssh");
     if multiplex {
-        let ctrl_dir: PathBuf = cache_dir()?.join("ssh-ctl");
+        let ctrl_dir: PathBuf = cache_dir()?.join("c");
         let _ = std::fs::create_dir_all(&ctrl_dir);
+        let policy_tag = cfg.security.control_policy_tag(target_dev, is_inner);
         cmd.args([
             "-o",
             "ControlMaster=auto",
             "-o",
-            &format!("ControlPath={}", ctrl_dir.join("%C").display()),
+            &format!(
+                "ControlPath={}",
+                ctrl_dir.join(format!("{policy_tag}-%C")).display()
+            ),
             "-o",
             "ControlPersist=10m",
         ]);
     }
     if batch {
         cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]);
-        // Prevent OpenSSH ProxyJump (`-J`) child processes from opening /dev/tty for passwords
+        // Prevent OpenSSH ProxyCommand child processes from opening /dev/tty for passwords
         cmd.env("SSH_ASKPASS", "/usr/bin/false")
             .env("SSH_ASKPASS_REQUIRE", "force");
     } else {
         cmd.args(["-o", "ConnectTimeout=8"]);
     }
+    let sec_args = cfg.security.ssh_security_args(target_dev, is_inner)?;
+    cmd.args(&sec_args);
     cmd.args([
-        "-o",
-        "StrictHostKeyChecking=accept-new",
         "-o",
         "ServerAliveInterval=15",
         "-o",
@@ -715,16 +899,20 @@ pub(crate) fn build_ssh_command_with_flags(
             .context("cloudflared binary required for cf:// host but not found in PATH")?;
         cmd.args([
             "-o",
-            &format!("ProxyCommand={cf_bin} access ssh --hostname {cf_host}"),
+            &format!(
+                "ProxyCommand={} access ssh --hostname {}",
+                sh_quote(&cf_bin),
+                sh_quote(cf_host)
+            ),
         ]);
-    } else if let Some(jump) = build_jump_arg(cfg, route) {
-        cmd.args(["-J", &jump]);
+    } else if let Some(proxy_cmd) = build_proxy_command_chain(cfg, route, batch)? {
+        cmd.args(["-o", &format!("ProxyCommand={proxy_cmd}")]);
     }
     if let Some(p) = target_dev.port {
         cmd.args(["-p", &p.to_string()]);
     }
     if let Some(key) = target_dev.expanded_identity_file() {
-        cmd.args(["-i", &key, "-o", "IdentitiesOnly=yes"]);
+        cmd.args(["-i", &key]);
     }
     cmd.args(extra_flags);
     cmd.arg(target);

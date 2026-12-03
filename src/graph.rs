@@ -58,6 +58,24 @@ impl Route {
         self.steps.len()
     }
 
+    pub fn compact_path_with_cfg(&self, cfg: &HopConfig) -> String {
+        if self.steps.len() == 1 {
+            let host = &self.steps[0].host;
+            let transport = crate::config::classify_host_transport_with_cfg(cfg, host);
+            let label = match transport {
+                "vpn/zt" => "vpn",
+                other => other,
+            };
+            format!("direct ({label})")
+        } else {
+            self.steps
+                .iter()
+                .map(|s| s.alias.as_str())
+                .collect::<Vec<_>>()
+                .join(" -> ")
+        }
+    }
+
     pub fn compact_path(&self) -> String {
         if self.steps.len() == 1 {
             let host = &self.steps[0].host;
@@ -140,11 +158,22 @@ pub fn probe_cloudflare_host(cf_host: &str, timeout: Duration) -> Option<f64> {
     Some(elapsed_ms.max(45.0))
 }
 
-/// Races all configured `hosts` for one device in parallel and returns all reachable hosts sorted by RTT.
-pub fn probe_device_hosts(dev: &Device, timeout: Duration) -> Vec<(String, f64)> {
+/// Races all effective hosts for one device in parallel and returns all reachable hosts.
+/// For `inner` devices, a reachable `mesh_ip` (inner WireGuard PSK tunnel) is strictly preferred first.
+pub fn probe_device_hosts(
+    cfg: &HopConfig,
+    dev: &Device,
+    is_self: bool,
+    timeout: Duration,
+) -> Vec<(String, f64)> {
     let port = dev.ssh_port();
-    let mut handles = Vec::with_capacity(dev.hosts.len());
-    for host in dev.hosts.clone() {
+    let hosts = dev.effective_hosts(cfg, is_self);
+    let preferred_mesh = dev
+        .is_inner(is_self)
+        .then(|| dev.clean_mesh_ip().map(str::to_string))
+        .flatten();
+    let mut handles = Vec::with_capacity(hosts.len());
+    for host in hosts {
         handles.push(thread::spawn(move || {
             if let Some(cf_host) = parse_cloudflare_host(&host) {
                 probe_cloudflare_host(cf_host, timeout.max(Duration::from_millis(1800)))
@@ -158,7 +187,15 @@ pub fn probe_device_hosts(dev: &Device, timeout: Duration) -> Vec<(String, f64)>
         .into_iter()
         .filter_map(|h| h.join().ok().flatten())
         .collect();
-    hits.sort_by(|a, b| a.1.total_cmp(&b.1));
+    hits.sort_by(|a, b| {
+        let a_mesh = preferred_mesh.as_deref() == Some(a.0.as_str());
+        let b_mesh = preferred_mesh.as_deref() == Some(b.0.as_str());
+        match (a_mesh, b_mesh) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a.1.total_cmp(&b.1),
+        }
+    });
     hits
 }
 
@@ -172,8 +209,9 @@ pub fn probe_local(cfg: &HopConfig, timeout: Duration) -> EdgeGraph {
         }
         let alias = alias.clone();
         let dev = dev.clone();
+        let cfg_clone = cfg.clone();
         handles.push(thread::spawn(move || {
-            let hits = probe_device_hosts(&dev, timeout);
+            let hits = probe_device_hosts(&cfg_clone, &dev, false, timeout);
             (alias, hits)
         }));
     }
@@ -199,7 +237,7 @@ pub fn probe_local(cfg: &HopConfig, timeout: Duration) -> EdgeGraph {
         .map(|(alias, dev)| NodeInfo {
             alias: alias.clone(),
             relay: dev.relay.unwrap_or(false),
-            hosts: dev.hosts.clone(),
+            hosts: dev.effective_hosts(cfg, alias == &self_node),
             description: dev.description.clone(),
         })
         .collect();
@@ -220,39 +258,38 @@ pub fn probe_fleet(cfg: &HopConfig, timeout: Duration) -> EdgeGraph {
     let mut graph = probe_local(cfg, timeout);
 
     // Find best direct host for each reachable relay peer
-    let mut relay_targets: Vec<(String, String, Device)> = Vec::new();
+    let mut relay_targets: Vec<(String, String, Device, bool)> = Vec::new();
     for (alias, dev) in &cfg.devices {
         if !dev.relay.unwrap_or(false) || alias == &graph.self_node {
             continue;
         }
+        let is_inner = dev.is_inner(false);
         if let Some(best) = graph
             .edges
             .iter()
             .filter(|e| e.from == graph.self_node && e.to == *alias)
             .min_by(|a, b| a.rtt_ms.total_cmp(&b.rtt_ms))
         {
-            relay_targets.push((alias.clone(), best.host.clone(), dev.clone()));
+            relay_targets.push((alias.clone(), best.host.clone(), dev.clone(), is_inner));
         }
     }
 
     let mut handles = Vec::with_capacity(relay_targets.len());
-    for (alias, host, dev) in relay_targets {
+    for (alias, host, dev, is_inner) in relay_targets {
+        let sec = cfg.security.clone();
         handles.push(thread::spawn(move || {
             let target = dev.target_spec(&host);
+            let Ok(sec_args) = sec.ssh_security_args(&dev, is_inner) else {
+                return Vec::new();
+            };
             let mut cmd = Command::new("ssh");
-            cmd.args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=3",
-                "-o",
-                "StrictHostKeyChecking=accept-new",
-            ]);
+            cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]);
+            cmd.args(sec_args);
             if let Some(p) = dev.port {
                 cmd.args(["-p", &p.to_string()]);
             }
             if let Some(key) = dev.expanded_identity_file() {
-                cmd.args(["-i", &key, "-o", "IdentitiesOnly=yes"]);
+                cmd.args(["-i", &key]);
             }
             cmd.args([&target, "hop probe --local --json"]);
             cmd.stdin(Stdio::null());

@@ -1,10 +1,10 @@
 [package]
 name = "hop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Trusted device network (hopnet) across LAN, Tailscale, ZeroTier, and custom VPNs: multi-hop SSH, tunnels, and automatic dev-server access"
+description = "Zero-trust device network (hopnet) with inner/outer tiers, WireGuard pairwise-PSK mesh, and post-quantum OpenSSH"
 repository = "https://github.com/ethvor/hop"
 readme = "README.md"
 keywords = ["ssh", "tailscale", "networking", "tunnel", "cli"]

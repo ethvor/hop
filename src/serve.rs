@@ -349,7 +349,7 @@ pub(crate) fn collect_fleet_reports(cfg: &HopConfig) -> Vec<PeerServeOutcome> {
     let targets: Vec<String> = cfg
         .devices
         .iter()
-        .filter(|(alias, dev)| alias.as_str() != self_label && dev.trusted.unwrap_or(false))
+        .filter(|(alias, dev)| alias.as_str() != self_label && dev.is_inner(false))
         .map(|(alias, _)| alias.clone())
         .collect();
 
@@ -361,10 +361,9 @@ pub(crate) fn collect_fleet_reports(cfg: &HopConfig) -> Vec<PeerServeOutcome> {
             !ranked_acyclic_routes(g, &g.self_node, &alias, cfg.effective_max_hops()).is_empty()
         });
         handles.push(thread::spawn(move || {
-            let direct_ok = cfg_clone
-                .devices
-                .get(&alias)
-                .is_some_and(|dev| !probe_device_hosts(dev, Duration::from_millis(650)).is_empty());
+            let direct_ok = cfg_clone.devices.get(&alias).is_some_and(|dev| {
+                !probe_device_hosts(&cfg_clone, dev, false, Duration::from_millis(650)).is_empty()
+            });
             if !direct_ok && !has_cached_route {
                 return PeerServeOutcome {
                     device: alias,

@@ -3,6 +3,7 @@ use std::env;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,310 @@ pub const DEFAULT_MAX_HOPS: usize = 3;
 pub const DEFAULT_WATCH_POLL_SECS: u64 = 5;
 pub const DEFAULT_PUSH_INTERVAL_SECS: u64 = 15;
 pub const DEFAULT_SNAPSHOT_INTERVAL_SECS: u64 = 120;
+pub const DEFAULT_MESH_INTERFACE: &str = "wg-hop";
+pub const DEFAULT_MESH_SUBNET: &str = "10.99.0.0/24";
+pub const DEFAULT_MESH_PORT: u16 = 51820;
+pub const DEFAULT_MESH_KEEPALIVE_SECS: u16 = 25;
+
+pub const KEX_PQ_STRICT_LIST: &[&str] = &[
+    "mlkem768x25519-sha256",
+    "sntrup761x25519-sha512",
+    "sntrup761x25519-sha512@openssh.com",
+];
+pub const KEX_NON_NIST_PQ_LIST: &[&str] = &[
+    "sntrup761x25519-sha512",
+    "sntrup761x25519-sha512@openssh.com",
+];
+
+fn local_ssh_supported_kex() -> &'static BTreeSet<String> {
+    static CACHE: OnceLock<BTreeSet<String>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut set = BTreeSet::new();
+        if let Ok(out) = std::process::Command::new("ssh")
+            .args(["-Q", "kex"])
+            .output()
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let t = line.trim();
+                if !t.is_empty() {
+                    set.insert(t.to_string());
+                }
+            }
+        }
+        set
+    })
+}
+
+/// Validates a wg-quick interface name (1..=15 chars, `[A-Za-z0-9_=+.-]`, no path traversal).
+pub fn validate_wg_interface_name(raw: &str) -> Result<&str> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.len() > 15
+        || s == "."
+        || s == ".."
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'=' | b'+' | b'.' | b'-'))
+    {
+        bail!(
+            "invalid [mesh] interface name '{raw}' (expected 1..=15 chars from [A-Za-z0-9_=+.-])"
+        );
+    }
+    Ok(s)
+}
+
+/// Parses a CIDR string (`ip/prefix`) and validates prefix length for IPv4 or IPv6.
+pub fn parse_cidr(raw: &str) -> Result<(IpAddr, u8)> {
+    let trimmed = raw.trim();
+    let (ip_str, prefix_str) = trimmed
+        .split_once('/')
+        .with_context(|| format!("invalid CIDR '{raw}' (expected ip/prefix)"))?;
+    let ip: IpAddr = ip_str
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid network IP in CIDR '{raw}'"))?;
+    let prefix: u8 = prefix_str
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid prefix length in CIDR '{raw}'"))?;
+    let max = match ip {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    if prefix > max {
+        bail!("prefix length /{prefix} out of range for CIDR '{raw}'");
+    }
+    Ok((ip, prefix))
+}
+
+/// Checks whether `addr` belongs to the network `net/prefix` (matching address family).
+pub fn ip_in_cidr(addr: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    match (addr, net) {
+        (IpAddr::V4(a), IpAddr::V4(n)) => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            (u32::from(a) & mask) == (u32::from(n) & mask)
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+            (u128::from(a) & mask) == (u128::from(n) & mask)
+        }
+        _ => false,
+    }
+}
+
+/// Trust tier separating full-trust inner mesh devices from blind/one-way outer nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceTier {
+    /// Fully trusted personal devices eligible for the WireGuard pairwise-PSK inner mesh and private dev servers.
+    Inner,
+    /// Blind relays, one-way jump hosts, or semi-trusted endpoints excluded from the inner PSK mesh and dev servers.
+    Outer,
+}
+
+impl DeviceTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceTier::Inner => "inner",
+            DeviceTier::Outer => "outer",
+        }
+    }
+}
+
+/// Zero-trust cryptographic and SSH policy (ships hardened defaults).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityConfig {
+    /// SSH key-exchange policy:
+    /// - `"pq-strict"` (default): hybrid post-quantum (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`)
+    /// - `"non-nist-pq"`: non-NIST hybrid (`sntrup761x25519-sha512` only — zero NIST/ML-KEM)
+    /// - `"auto"`: defer to system OpenSSH defaults
+    #[serde(default = "default_kex_policy")]
+    pub kex_policy: String,
+    /// Require pinned SSH host keys (`StrictHostKeyChecking=yes`). Use `hop keys pin <device>` to onboard hosts.
+    #[serde(default = "default_true")]
+    pub strict_host_keys: bool,
+    /// Allow SSH agent forwarding (`ForwardAgent=yes`). Default `false` (strictly disabled).
+    #[serde(default)]
+    pub forward_agent: bool,
+    /// Enforce `IdentitiesOnly=yes` to prevent ssh-agent key spraying (always enforced for `outer` nodes).
+    #[serde(default = "default_true")]
+    pub identities_only: bool,
+    /// Fail-closed inner mesh routing: when `true`, `inner` devices ONLY route via `mesh_ip`
+    /// (WireGuard pairwise-PSK tunnel) and never fall back to untrusted outer LAN/Tailscale or outer relays.
+    #[serde(default)]
+    pub require_inner_mesh: bool,
+    /// Allow legacy classical Eternal Terminal (`et`, Curve25519) when `use_et = true` on a device. Default `false`.
+    #[serde(default)]
+    pub allow_legacy_et: bool,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            kex_policy: default_kex_policy(),
+            strict_host_keys: true,
+            forward_agent: false,
+            identities_only: true,
+            require_inner_mesh: false,
+            allow_legacy_et: false,
+        }
+    }
+}
+
+impl SecurityConfig {
+    pub fn effective_kex_policy<'a>(&'a self, device_override: Option<&'a str>) -> &'a str {
+        device_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.kex_policy.trim())
+    }
+
+    pub fn kex_algorithms_for(&self, device_override: Option<&str>) -> Result<Option<String>> {
+        let policy = self.effective_kex_policy(device_override).to_ascii_lowercase();
+        let wanted: &[&str] = match policy.as_str() {
+            "" | "pq-strict" | "pq" => KEX_PQ_STRICT_LIST,
+            "non-nist-pq" | "non-nist" | "sntrup" => KEX_NON_NIST_PQ_LIST,
+            "auto" | "system" => return Ok(None),
+            other => bail!(
+                "invalid security.kex_policy '{other}' (expected 'pq-strict', 'non-nist-pq', or 'auto')"
+            ),
+        };
+        let supported = local_ssh_supported_kex();
+        let filtered: Vec<&str> = if supported.is_empty() {
+            wanted.to_vec()
+        } else {
+            wanted
+                .iter()
+                .copied()
+                .filter(|alg| supported.contains(*alg))
+                .collect()
+        };
+        if filtered.is_empty() {
+            bail!(
+                "local OpenSSH client supports none of the required post-quantum KEX algorithms for policy '{policy}' (wanted: {})",
+                wanted.join(", ")
+            );
+        }
+        Ok(Some(filtered.join(",")))
+    }
+
+    /// Compact 5-char tag reflecting the active SSH security policy so ControlMaster sockets never cross policy changes
+    /// while staying well under macOS's 104-byte Unix domain socket path limit.
+    pub fn control_policy_tag(&self, target_dev: &Device, is_target_inner: bool) -> String {
+        let k = match self
+            .effective_kex_policy(target_dev.kex_policy.as_deref())
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "" | "pq-strict" | "pq" => 'p',
+            "non-nist-pq" | "non-nist" | "sntrup" => 'n',
+            "auto" | "system" => 'a',
+            _ => 'x',
+        };
+        let sh = if self.strict_host_keys { '1' } else { '0' };
+        let fa = if self.forward_agent && is_target_inner {
+            '1'
+        } else {
+            '0'
+        };
+        let io = if !is_target_inner || self.identities_only {
+            '1'
+        } else {
+            '0'
+        };
+        let tier = if is_target_inner { 'i' } else { 'o' };
+        format!("{k}{sh}{fa}{io}{tier}")
+    }
+
+    /// Canonical OpenSSH security flags enforced on every `hop` SSH invocation (`ssh`, `run`, `tunnel`, `cp`, `probe`).
+    pub fn ssh_security_args(
+        &self,
+        target_dev: &Device,
+        is_target_inner: bool,
+    ) -> Result<Vec<String>> {
+        let mut args = Vec::new();
+        if let Some(kex) = self.kex_algorithms_for(target_dev.kex_policy.as_deref())? {
+            args.push("-o".to_string());
+            args.push(format!("KexAlgorithms={kex}"));
+        }
+        args.push("-o".to_string());
+        args.push(if self.strict_host_keys {
+            "StrictHostKeyChecking=yes".to_string()
+        } else {
+            "StrictHostKeyChecking=accept-new".to_string()
+        });
+        args.push("-o".to_string());
+        args.push("ForwardX11=no".to_string());
+        if !self.forward_agent || !is_target_inner {
+            args.push("-o".to_string());
+            args.push("ForwardAgent=no".to_string());
+        }
+        if !is_target_inner || self.identities_only {
+            args.push("-o".to_string());
+            args.push("IdentitiesOnly=yes".to_string());
+        }
+        Ok(args)
+    }
+}
+
+/// Inner WireGuard pairwise-PSK mesh configuration (`[mesh]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshConfig {
+    /// WireGuard interface name (default: `"wg-hop"`)
+    #[serde(default = "default_mesh_interface")]
+    pub interface: String,
+    /// Inner private CIDR subnet (default: `"10.99.0.0/24"`)
+    #[serde(default = "default_mesh_subnet")]
+    pub subnet: String,
+    /// Default WireGuard UDP listen port (default: `51820`)
+    #[serde(default = "default_mesh_port")]
+    pub listen_port: u16,
+    /// PersistentKeepalive seconds for roaming NAT traversal (default: `25`)
+    #[serde(default = "default_mesh_keepalive")]
+    pub keepalive_secs: u16,
+    /// Generate optional Rosenpass (Classic McEliece + Kyber + offline PSK) config alongside `wg-hop.conf`
+    #[serde(default)]
+    pub rosenpass: bool,
+}
+
+impl Default for MeshConfig {
+    fn default() -> Self {
+        Self {
+            interface: default_mesh_interface(),
+            subnet: default_mesh_subnet(),
+            listen_port: DEFAULT_MESH_PORT,
+            keepalive_secs: DEFAULT_MESH_KEEPALIVE_SECS,
+            rosenpass: false,
+        }
+    }
+}
+
+fn default_kex_policy() -> String {
+    "pq-strict".to_string()
+}
+
+fn default_mesh_interface() -> String {
+    DEFAULT_MESH_INTERFACE.to_string()
+}
+
+fn default_mesh_subnet() -> String {
+    DEFAULT_MESH_SUBNET.to_string()
+}
+
+fn default_mesh_port() -> u16 {
+    DEFAULT_MESH_PORT
+}
+
+fn default_mesh_keepalive() -> u16 {
+    DEFAULT_MESH_KEEPALIVE_SECS
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HopnetConfig {
@@ -211,6 +516,12 @@ pub struct HopConfig {
     /// Additional trusted non-SSH peer names or IPs (e.g. mobile devices on Tailscale/ZeroTier/VPN)
     #[serde(default)]
     pub trusted_peers: Vec<String>,
+    /// Zero-trust security policy (ships hardened PQ-SSH + strict host-key defaults)
+    #[serde(default)]
+    pub security: SecurityConfig,
+    /// Inner WireGuard pairwise-PSK mesh configuration
+    #[serde(default)]
+    pub mesh: MeshConfig,
     /// Formal hopnet exposure and sync configuration
     #[serde(default)]
     pub hopnet: HopnetConfig,
@@ -244,7 +555,20 @@ impl HopConfig {
         "local".to_string()
     }
 
+    pub fn is_device_inner(&self, alias: &str) -> bool {
+        let is_self = alias == self.self_label();
+        match self.devices.get(alias) {
+            Some(dev) => dev.is_inner(is_self),
+            None => is_self,
+        }
+    }
+
     pub fn relay_aliases_for(&self, target: &str) -> Vec<String> {
+        let target_is_inner = self.is_device_inner(target);
+        if self.security.require_inner_mesh && target_is_inner {
+            // Fail closed: inner nodes must never traverse outer/untrusted relays when require_inner_mesh is active.
+            return Vec::new();
+        }
         if let Some(dev) = self.devices.get(target)
             && !dev.via.is_empty()
         {
@@ -262,17 +586,20 @@ impl HopConfig {
             .collect()
     }
 
-    /// Lowercase identifiers (aliases, short DNS labels, full hostnames, IPs) of personal trusted peers.
+    /// Lowercase identifiers (aliases, short DNS labels, full hostnames, IPs) of personal inner/trusted peers.
     pub fn trusted_identifiers(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        let self_lbl = self.self_label().to_ascii_lowercase();
-        out.insert(self_lbl);
+        let self_lbl = self.self_label();
+        out.insert(self_lbl.to_ascii_lowercase());
 
         for (alias, dev) in &self.devices {
-            if !dev.trusted.unwrap_or(false) {
+            if !dev.is_inner(alias == &self_lbl) {
                 continue;
             }
             out.insert(alias.to_ascii_lowercase());
+            if let Some(mesh_ip) = dev.clean_mesh_ip() {
+                insert_host_variants(&mut out, mesh_ip);
+            }
             for h in &dev.hosts {
                 insert_host_variants(&mut out, h);
             }
@@ -283,7 +610,7 @@ impl HopConfig {
         out
     }
 
-    /// Literal IPv4/IPv6 addresses configured on trusted devices and `trusted_peers` (plus loopback).
+    /// Literal IPv4/IPv6 addresses configured on inner/trusted devices and `trusted_peers` (plus loopback).
     pub fn trusted_ips(&self) -> BTreeSet<IpAddr> {
         let mut out = BTreeSet::new();
         out.insert(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
@@ -291,8 +618,13 @@ impl HopConfig {
 
         let self_lbl = self.self_label();
         for (alias, dev) in &self.devices {
-            if !dev.trusted.unwrap_or(false) && alias != &self_lbl {
+            if !dev.is_inner(alias == &self_lbl) {
                 continue;
+            }
+            if let Some(mesh_ip) = dev.clean_mesh_ip()
+                && let Ok(ip) = mesh_ip.parse::<IpAddr>()
+            {
+                out.insert(ip.to_canonical());
             }
             for h in &dev.hosts {
                 if let Ok(ip) = h.trim().parse::<IpAddr>() {
@@ -311,6 +643,15 @@ impl HopConfig {
             }
         }
         out
+    }
+
+    /// Returns true if `host` matches any configured inner device `mesh_ip`.
+    pub fn is_known_mesh_ip(&self, host: &str) -> bool {
+        let trimmed = host.trim();
+        let self_lbl = self.self_label();
+        self.devices.iter().any(|(alias, dev)| {
+            dev.is_inner(alias == &self_lbl) && dev.clean_mesh_ip() == Some(trimmed)
+        })
     }
 }
 
@@ -348,6 +689,14 @@ pub fn slugify_label(raw: &str) -> String {
     } else {
         out
     }
+}
+
+/// Classifies a host address with awareness of configured inner WireGuard mesh IPs.
+pub fn classify_host_transport_with_cfg(cfg: &HopConfig, host: &str) -> &'static str {
+    if cfg.is_known_mesh_ip(host) {
+        return "inner-wg";
+    }
+    classify_host_transport(host)
 }
 
 /// Classifies a host address into a human transport label (`cloudflare`, `tailscale`, `lan`, `vpn`, or `dns`).
@@ -436,6 +785,22 @@ pub struct Device {
     /// Whether this device is a personal trusted peer allowed to access exposed private servers
     #[serde(default)]
     pub trusted: Option<bool>,
+    /// Explicit trust tier (`"inner"` for trusted PSK mesh nodes, `"outer"` for blind/one-way relays).
+    /// When omitted, defaults to `inner` if `trusted = true` (or local self), else `outer`.
+    #[serde(default)]
+    pub tier: Option<DeviceTier>,
+    /// Inner WireGuard pairwise-PSK IP address (e.g. `"10.99.0.1"`). Only honored on `inner` tier devices.
+    #[serde(default)]
+    pub mesh_ip: Option<String>,
+    /// Inner WireGuard public key (base64). Only honored on `inner` tier devices.
+    #[serde(default)]
+    pub mesh_pubkey: Option<String>,
+    /// Optional explicit outer WireGuard endpoint (`host:port`). Defaults to first outer host + `[mesh] listen_port`.
+    #[serde(default)]
+    pub mesh_endpoint: Option<String>,
+    /// Optional per-device SSH KEX policy override (`"pq-strict"`, `"non-nist-pq"`, or `"auto"`).
+    #[serde(default)]
+    pub kex_policy: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
 }
@@ -471,6 +836,69 @@ fn default_scheme() -> String {
 }
 
 impl Device {
+    pub fn effective_tier(&self, is_self: bool) -> DeviceTier {
+        if let Some(t) = self.tier {
+            return t;
+        }
+        if is_self || self.trusted.unwrap_or(false) {
+            DeviceTier::Inner
+        } else {
+            DeviceTier::Outer
+        }
+    }
+
+    pub fn is_inner(&self, is_self: bool) -> bool {
+        self.effective_tier(is_self) == DeviceTier::Inner
+    }
+
+    pub fn is_outer(&self, is_self: bool) -> bool {
+        self.effective_tier(is_self) == DeviceTier::Outer
+    }
+
+    pub fn clean_mesh_ip(&self) -> Option<&str> {
+        let s = self.mesh_ip.as_deref()?.trim();
+        if s.is_empty() || s.parse::<IpAddr>().is_err() {
+            return None;
+        }
+        Some(s)
+    }
+
+    pub fn parsed_mesh_ip(&self) -> Result<Option<IpAddr>> {
+        let Some(raw) = self.mesh_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let ip: IpAddr = raw
+            .parse()
+            .with_context(|| format!("invalid mesh_ip '{raw}' (must be a literal IPv4/IPv6 address)"))?;
+        Ok(Some(ip))
+    }
+
+    /// Candidate hosts to probe/connect for this device under the active `[security]` policy.
+    /// - If `inner` and `security.require_inner_mesh` is true: returns ONLY `mesh_ip` (fail-closed!).
+    /// - If `inner` and `mesh_ip` is set: includes `mesh_ip` first followed by outer `hosts`.
+    /// - If `outer`: returns only outer `hosts` (never uses `mesh_ip`).
+    pub fn effective_hosts(&self, cfg: &HopConfig, is_self: bool) -> Vec<String> {
+        if self.is_outer(is_self) {
+            return self.hosts.clone();
+        }
+        if cfg.security.require_inner_mesh {
+            return self
+                .clean_mesh_ip()
+                .map(|ip| vec![ip.to_string()])
+                .unwrap_or_default();
+        }
+        let mut out = Vec::with_capacity(self.hosts.len() + 1);
+        if let Some(ip) = self.clean_mesh_ip() {
+            out.push(ip.to_string());
+        }
+        for h in &self.hosts {
+            if !out.iter().any(|existing| existing == h) {
+                out.push(h.clone());
+            }
+        }
+        out
+    }
+
     pub fn ssh_port(&self) -> u16 {
         self.port.unwrap_or(22)
     }
@@ -495,13 +923,14 @@ impl Device {
         Some(raw.to_string())
     }
 
-    /// Formats `user@host:port` for OpenSSH `-J` ProxyJump flags.
-    pub fn jump_spec(&self, host: &str) -> String {
-        let base = self.target_spec(host);
-        match self.port {
-            Some(p) if p != 22 => format!("{base}:{p}"),
-            _ => base,
-        }
+    /// Formats `user@host:path` (or `user@[v6]:path`) for `rsync`.
+    pub fn rsync_spec(&self, host: &str, path: &str) -> String {
+        let formatted_host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        format!("{}:{path}", self.target_spec(&formatted_host))
     }
 }
 
@@ -513,6 +942,42 @@ pub fn config_path() -> Result<PathBuf> {
     }
     let home = dirs::home_dir().context("could not resolve home directory")?;
     Ok(home.join(".config").join("hop").join("devices.toml"))
+}
+
+pub fn hop_config_dir() -> Result<PathBuf> {
+    let cfg = config_path()?;
+    cfg.parent()
+        .map(Path::to_path_buf)
+        .context("could not resolve hop config directory")
+}
+
+pub fn mesh_dir() -> Result<PathBuf> {
+    Ok(hop_config_dir()?.join("mesh"))
+}
+
+fn encode_alias_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.as_bytes() {
+        if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("_{b:02x}"));
+        }
+    }
+    out
+}
+
+pub fn mesh_psk_path(node_a: &str, node_b: &str) -> Result<PathBuf> {
+    let (first, second) = if node_a <= node_b {
+        (node_a, node_b)
+    } else {
+        (node_b, node_a)
+    };
+    let enc_a = encode_alias_component(first);
+    let enc_b = encode_alias_component(second);
+    Ok(mesh_dir()?
+        .join("psks")
+        .join(format!("{enc_a}--{enc_b}.psk")))
 }
 
 pub fn cache_dir() -> Result<PathBuf> {
