@@ -698,6 +698,7 @@ fn resolve_wg_runtime_interface(logical_iface: &str) -> Option<String> {
 struct WgPeerRuntime {
     has_psk: bool,
     endpoint: Option<String>,
+    allowed_ips: Vec<String>,
     latest_handshake: u64,
     rx_bytes: u64,
     tx_bytes: u64,
@@ -739,6 +740,12 @@ fn read_wg_runtime(logical_iface: &str) -> WgDumpResult {
             let pubkey = cols[0].trim().to_string();
             let psk_col = cols[1].trim();
             let ep = cols[2].trim();
+            let allowed_ips = cols[3]
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "(none)")
+                .map(str::to_string)
+                .collect();
             let hs = cols[4].trim().parse::<u64>().unwrap_or(0);
             let rx = cols[5].trim().parse::<u64>().unwrap_or(0);
             let tx = cols[6].trim().parse::<u64>().unwrap_or(0);
@@ -747,6 +754,7 @@ fn read_wg_runtime(logical_iface: &str) -> WgDumpResult {
                 WgPeerRuntime {
                     has_psk: psk_col != "(none)" && !psk_col.is_empty(),
                     endpoint: (ep != "(none)" && !ep.is_empty()).then(|| ep.to_string()),
+                    allowed_ips,
                     latest_handshake: hs,
                     rx_bytes: rx,
                     tx_bytes: tx,
@@ -816,7 +824,11 @@ pub(crate) fn verify_inner_mesh_active(cfg: &HopConfig, alias: &str) -> Result<(
         let ok = if cfg!(target_os = "macos") {
             match expected_rt.as_deref() {
                 Some(rt) if rt.starts_with("utun") => route_dev == rt,
-                _ => route_dev.starts_with("utun"),
+                _ => {
+                    bail!(
+                        "refusing connection to inner device '{alias}' ({target_ip}): could not resolve exact WireGuard runtime interface for '{iface}' (will not trust arbitrary utun interface)"
+                    );
+                }
             }
         } else {
             route_dev == iface
@@ -832,18 +844,45 @@ pub(crate) fn verify_inner_mesh_active(cfg: &HopConfig, alias: &str) -> Result<(
         );
     }
 
-    if let WgDumpResult::Available { peers, .. } = read_wg_runtime(iface)
-        && let Some(pk) = dev.mesh_pubkey.as_deref().map(str::trim)
-    {
-        match peers.get(pk) {
-            Some(rt) if rt.has_psk => {}
-            Some(_) => bail!(
-                "refusing connection to inner device '{alias}': WireGuard peer is loaded WITHOUT a 256-bit PresharedKey"
-            ),
-            None => bail!(
-                "refusing connection to inner device '{alias}': peer pubkey is not loaded on active WireGuard interface '{iface}'"
-            ),
+    let pk = dev
+        .mesh_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| {
+            format!(
+                "refusing connection to inner device '{alias}': missing `mesh_pubkey` required for strict PSK verification"
+            )
+        })?;
+
+    let WgDumpResult::Available { peers, .. } = read_wg_runtime(iface) else {
+        bail!(
+            "refusing connection to inner device '{alias}': unable to read live `wg show {iface} dump` to verify peer pubkey, AllowedIPs, and 256-bit PresharedKey"
+        );
+    };
+
+    match peers.get(pk) {
+        Some(rt) => {
+            if !rt.has_psk {
+                bail!(
+                    "refusing connection to inner device '{alias}': WireGuard peer is loaded WITHOUT a 256-bit PresharedKey"
+                );
+            }
+            let covers_target = rt.allowed_ips.iter().any(|cidr| {
+                crate::config::parse_cidr(cidr)
+                    .map(|(net, prefix)| crate::config::ip_in_cidr(target_ip, net, prefix))
+                    .unwrap_or(false)
+            });
+            if !covers_target {
+                bail!(
+                    "refusing connection to inner device '{alias}': WireGuard peer AllowedIPs ({:?}) do not cover {target_ip}",
+                    rt.allowed_ips
+                );
+            }
         }
+        None => bail!(
+            "refusing connection to inner device '{alias}': peer pubkey is not loaded on active WireGuard interface '{iface}'"
+        ),
     }
     Ok(())
 }

@@ -145,6 +145,52 @@ impl DeviceTier {
     }
 }
 
+/// Explicit vault participation role (never inferred from `trusted` alone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VaultRole {
+    /// Full-trust inner workstation holding the derived `hop PRK`, equal causal writer/resolver for the inner vault.
+    Root,
+    /// Read-only inner appliance receiving ONLY explicitly granted item projections (never holds `hop PRK` or root journal).
+    Leaf,
+    /// Explicitly excluded from vault replication.
+    None,
+}
+
+impl VaultRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VaultRole::Root => "root",
+            VaultRole::Leaf => "leaf",
+            VaultRole::None => "none",
+        }
+    }
+}
+
+/// Inner-to-inner causal vault sync configuration (`[vault]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultConfig {
+    /// 16-byte vault identifier encoded as 32 lowercase hex characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_id: Option<String>,
+    /// Immediately push committed vault mutations to eligible awake inner peers (event-driven, zero polling). Default: true.
+    #[serde(default = "default_true")]
+    pub sync_on_write: bool,
+    /// Fail closed for vault sync unless `wg-hop` inner PSK mesh is active (also honors `[security] require_inner_mesh`).
+    #[serde(default)]
+    pub require_inner_mesh: bool,
+}
+
+impl Default for VaultConfig {
+    fn default() -> Self {
+        Self {
+            vault_id: None,
+            sync_on_write: true,
+            require_inner_mesh: false,
+        }
+    }
+}
+
 /// Zero-trust cryptographic and SSH policy (ships hardened defaults).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityConfig {
@@ -544,6 +590,9 @@ pub struct HopConfig {
     /// Inner WireGuard pairwise-PSK mesh configuration
     #[serde(default)]
     pub mesh: MeshConfig,
+    /// Inner-to-inner causal vault configuration
+    #[serde(default)]
+    pub vault: VaultConfig,
     /// Formal hopnet exposure and sync configuration
     #[serde(default)]
     pub hopnet: HopnetConfig,
@@ -823,6 +872,15 @@ pub struct Device {
     /// Optional per-device SSH KEX policy override (`"pq-strict"`, `"non-nist-pq"`, or `"auto"`).
     #[serde(default)]
     pub kex_policy: Option<String>,
+    /// Explicit vault participation role (`"root"`, `"leaf"`, or `"none"`). Requires explicit `tier = "inner"`.
+    #[serde(default)]
+    pub vault_role: Option<VaultRole>,
+    /// Exact item IDs granted to a `vault_role = "leaf"` device (e.g. `["zfs:tank-data"]`). Ignored for outer/root.
+    #[serde(default)]
+    pub vault_grants: Vec<String>,
+    /// Optional dedicated SSH private key path used specifically for vault RPC calls (e.g. forced-command key on a leaf).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_ssh_key: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
 }
@@ -875,6 +933,15 @@ impl Device {
 
     pub fn is_outer(&self, is_self: bool) -> bool {
         self.effective_tier(is_self) == DeviceTier::Outer
+    }
+
+    /// Strict vault eligibility: requires EXPLICIT `tier = "inner"` AND explicit `vault_role`.
+    /// Never inferred from legacy `trusted = true` or local self.
+    pub fn explicit_vault_role(&self) -> VaultRole {
+        if self.tier != Some(DeviceTier::Inner) {
+            return VaultRole::None;
+        }
+        self.vault_role.unwrap_or(VaultRole::None)
     }
 
     pub fn clean_mesh_ip(&self) -> Option<&str> {
@@ -975,6 +1042,10 @@ pub fn hop_config_dir() -> Result<PathBuf> {
 
 pub fn mesh_dir() -> Result<PathBuf> {
     Ok(hop_config_dir()?.join("mesh"))
+}
+
+pub fn vault_dir() -> Result<PathBuf> {
+    Ok(hop_config_dir()?.join("vault"))
 }
 
 fn encode_alias_component(raw: &str) -> String {

@@ -7,6 +7,9 @@ mod hopnet;
 mod mesh;
 mod serve;
 mod ui;
+mod vault;
+mod vault_crypto;
+mod vault_store;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -132,6 +135,120 @@ enum Commands {
     /// Audit zero-trust security posture (PQ KEX, pinned host keys, inner/outer tiers, pairwise PSKs)
     #[command(alias = "security")]
     Doctor,
+    /// Manage the causal, event-driven inner-to-inner vault & deterministic HKDF-SHA-512 subkeys
+    Vault {
+        #[command(subcommand)]
+        action: VaultAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum VaultAction {
+    /// Initialize a root vault workstation from the canonical Principia Shamir VMK (derives isolated hop PRK)
+    Init {
+        /// Read canonical 32-byte VMK from local macOS Keychain (`principia-vault-vmk`)
+        #[arg(long)]
+        from_principia: bool,
+        /// Read canonical 32-byte base64url VMK from stdin
+        #[arg(long)]
+        vmk_stdin: bool,
+        /// Allocate a fresh writer incarnation ID (only after restoring a cloned machine)
+        #[arg(long)]
+        new_incarnation: bool,
+    },
+    /// Enroll another `tier = "inner"` + `vault_role = "root"` workstation (provisions hop PRK, never raw Principia VMK)
+    EnrollRoot { peer: String },
+    /// Accept root enrollment bundle on stdin (manual offline/local bootstrap only; remote enrollment uses `hop vault rpc`)
+    #[command(hide = true)]
+    AcceptRoot {
+        #[arg(long)]
+        local_bootstrap: bool,
+    },
+    /// Enroll a read-only `tier = "inner"` + `vault_role = "leaf"` appliance with scoped item grant keys
+    EnrollLeaf { peer: String },
+    /// Accept leaf enrollment bundle on stdin (manual offline/local bootstrap only; remote enrollment uses `hop vault rpc`)
+    #[command(hide = true)]
+    AcceptLeaf {
+        #[arg(long)]
+        local_bootstrap: bool,
+    },
+    /// Deterministically derive a domain-separated 256-bit subkey via HKDF-SHA-512 and register/sync it
+    Derive {
+        /// Immutable scope identifier (e.g. `zfs`, `apfs`, `disk-image`, `luks2`, `client-backup`)
+        scope: String,
+        /// Immutable target identifier (e.g. `tank-data`, `acasis-bulk`, `acasis-vault`, `pc1-linux`)
+        target: String,
+        /// Generation number (starts at 1)
+        #[arg(long = "gen", default_value_t = 1)]
+        generation: u64,
+        /// Output representation: `base64url` (43 chars), `hex` (64 chars), or `raw-base64`
+        #[arg(long, default_value = "base64url")]
+        format: String,
+        /// Optional non-secret consumer hint stored in vault-registry.toml
+        #[arg(long)]
+        hint: Option<String>,
+        /// Also save the derived credential to the local OS Keychain
+        #[arg(long)]
+        keychain: bool,
+        /// Print the derived secret to stdout
+        #[arg(long)]
+        print: bool,
+    },
+    /// Staged key rotation (`rotate <scope> <target>` proposes gen+1; `--confirm` activates after consumer verification)
+    Rotate {
+        scope: String,
+        target: String,
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long)]
+        print: bool,
+    },
+    /// Store a secret value read from stdin (never CLI argv) and immediately push to eligible inner peers
+    Set {
+        item: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Retrieve a secret value (fails closed on Conflict, Quarantined, or Deleted)
+    Get { item: String },
+    /// Tombstone (delete) a vault item and immediately fan out to eligible inner peers
+    Rm { item: String },
+    /// Resolve a causal conflict by selecting one of the conflicting head revision prefixes
+    Resolve {
+        item: String,
+        #[arg(long)]
+        keep: String,
+    },
+    /// Event-driven bilateral sync across awake inner peers (optional `--peer <alias>`)
+    Sync {
+        #[arg(long)]
+        peer: Option<String>,
+    },
+    /// One-shot wake-up / PostUp pull from an available root workstation
+    Pull {
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// Export HMAC-SHA-512 authenticated non-secret `vault-registry.toml` for forever Shamir recovery
+    ExportRegistry {
+        #[arg(long)]
+        out: Option<String>,
+    },
+    /// Verify HMAC-SHA-512 authenticity of a `vault-registry.toml` export
+    VerifyRegistry {
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Show local vault role, backend, causal items/conflicts, and inner/outer isolation
+    Status,
+    /// Fixed authenticated RPC entrypoint for inner vault sync/pull/enrollment (suitable for OpenSSH forced `command=...`)
+    #[command(hide = true)]
+    Rpc {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        role: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -472,6 +589,61 @@ fn main() -> Result<()> {
             }
         },
         Commands::Doctor => mesh::cmd_doctor(&cfg, cli.json)?,
+        Commands::Vault { action } => match action {
+            VaultAction::Init {
+                from_principia,
+                vmk_stdin,
+                new_incarnation,
+            } => vault::cmd_vault_init(&cfg, from_principia, vmk_stdin, new_incarnation)?,
+            VaultAction::EnrollRoot { peer } => vault::cmd_vault_enroll_root(&cfg, &peer)?,
+            VaultAction::AcceptRoot { local_bootstrap } => {
+                vault::cmd_vault_accept_root_local(&cfg, local_bootstrap)?
+            }
+            VaultAction::EnrollLeaf { peer } => vault::cmd_vault_enroll_leaf(&cfg, &peer)?,
+            VaultAction::AcceptLeaf { local_bootstrap } => {
+                vault::cmd_vault_accept_leaf_local(&cfg, local_bootstrap)?
+            }
+            VaultAction::Derive {
+                scope,
+                target,
+                generation,
+                format,
+                hint,
+                keychain,
+                print,
+            } => vault::cmd_vault_derive(
+                &cfg,
+                vault::DeriveArgs {
+                    scope: &scope,
+                    target: &target,
+                    generation,
+                    format_str: &format,
+                    hint: hint.as_deref(),
+                    save_keychain: keychain,
+                    print_secret: print,
+                },
+            )?,
+            VaultAction::Rotate {
+                scope,
+                target,
+                confirm,
+                print,
+            } => vault::cmd_vault_rotate(&cfg, &scope, &target, confirm, print)?,
+            VaultAction::Set { item, note } => vault::cmd_vault_set(&cfg, &item, note.as_deref())?,
+            VaultAction::Get { item } => vault::cmd_vault_get(&cfg, &item)?,
+            VaultAction::Rm { item } => vault::cmd_vault_rm(&cfg, &item)?,
+            VaultAction::Resolve { item, keep } => vault::cmd_vault_resolve(&cfg, &item, &keep)?,
+            VaultAction::Sync { peer } => vault::cmd_vault_sync(&cfg, peer.as_deref())?,
+            VaultAction::Pull { from } => vault::cmd_vault_pull(&cfg, from.as_deref())?,
+            VaultAction::ExportRegistry { out } => {
+                vault::cmd_vault_export_registry(&cfg, out.as_deref())?
+            }
+            VaultAction::VerifyRegistry { path } => {
+                vault::cmd_vault_verify_registry(&cfg, path.as_deref())?
+            }
+            VaultAction::Status => vault::cmd_vault_status(&cfg, cli.json)?,
+            VaultAction::Rpc { peer, role } => vault::cmd_vault_rpc(&cfg, &peer, &role)?,
+        },
     }
     Ok(())
 }
