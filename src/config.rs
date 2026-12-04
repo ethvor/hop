@@ -47,6 +47,22 @@ fn local_ssh_supported_kex() -> &'static BTreeSet<String> {
     })
 }
 
+fn local_ssh_supports_mldsa44() -> bool {
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        std::process::Command::new("ssh")
+            .args(["-Q", "key"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|l| l.trim() == "ssh-mldsa44-ed25519@openssh.com")
+            })
+    })
+}
+
 /// Validates a wg-quick interface name (1..=15 chars, `[A-Za-z0-9_=+.-]`, no path traversal).
 pub fn validate_wg_interface_name(raw: &str) -> Result<&str> {
     let s = raw.trim();
@@ -244,6 +260,12 @@ impl SecurityConfig {
         if let Some(kex) = self.kex_algorithms_for(target_dev.kex_policy.as_deref())? {
             args.push("-o".to_string());
             args.push(format!("KexAlgorithms={kex}"));
+        }
+        if local_ssh_supports_mldsa44() {
+            args.push("-o".to_string());
+            args.push("PubkeyAcceptedAlgorithms=+ssh-mldsa44-ed25519@openssh.com".to_string());
+            args.push("-o".to_string());
+            args.push("HostKeyAlgorithms=+ssh-mldsa44-ed25519@openssh.com".to_string());
         }
         args.push("-o".to_string());
         args.push(if self.strict_host_keys {
