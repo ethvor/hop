@@ -47,7 +47,7 @@ fn local_ssh_supported_kex() -> &'static BTreeSet<String> {
     })
 }
 
-fn local_ssh_supports_mldsa44() -> bool {
+pub(crate) fn local_ssh_supports_mldsa44() -> bool {
     static CACHE: OnceLock<bool> = OnceLock::new();
     *CACHE.get_or_init(|| {
         std::process::Command::new("ssh")

@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::config::{
-    Device, DeviceTier, HopConfig, VaultRole, expand_tilde_path, ip_in_cidr, parse_cidr, vault_dir,
+    Device, DeviceTier, HopConfig, VaultRole, expand_tilde_path, ip_in_cidr,
+    local_ssh_supports_mldsa44, parse_cidr, vault_dir,
 };
 use crate::connect::select_route;
 use crate::mesh::verify_inner_mesh_active;
@@ -1800,6 +1801,14 @@ fn call_peer_vault_rpc(
         "-o",
         &format!("KexAlgorithms={STRICT_VAULT_PQ_KEX}"),
     ]);
+    if local_ssh_supports_mldsa44() {
+        cmd.args([
+            "-o",
+            "PubkeyAcceptedAlgorithms=+ssh-mldsa44-ed25519@openssh.com",
+            "-o",
+            "HostKeyAlgorithms=+ssh-mldsa44-ed25519@openssh.com",
+        ]);
+    }
     // Honor optional forced-command vault SSH key first, then device identity_file.
     if let Some(key) = dev
         .vault_ssh_key
@@ -1846,16 +1855,30 @@ fn call_peer_vault_rpc(
     let out = child
         .wait_with_output()
         .with_context(|| format!("failed waiting for vault SSH RPC on '{peer_alias}'"))?;
-    if !out.status.success() {
+    if !out.status.success() || out.stdout.is_empty() {
         let err = String::from_utf8_lossy(&out.stderr);
+        let detail = err.trim();
+        if detail.is_empty() {
+            bail!(
+                "vault RPC on '{peer_alias}' returned empty output ({})",
+                out.status
+            );
+        }
         bail!(
-            "vault RPC on '{peer_alias}' failed ({}): {}",
-            out.status,
-            err.trim()
+            "vault RPC on '{peer_alias}' failed ({}): {detail}",
+            out.status
         );
     }
     let resp: VaultRpcResponse = serde_json::from_slice(&out.stdout).with_context(|| {
-        format!("invalid JSON vault RPC response from '{peer_alias}'")
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.trim().is_empty() {
+            format!("invalid JSON vault RPC response from '{peer_alias}'")
+        } else {
+            format!(
+                "invalid JSON vault RPC response from '{peer_alias}' (stderr: {})",
+                err.trim()
+            )
+        }
     })?;
     Ok(resp)
 }
@@ -2423,14 +2446,13 @@ pub fn cmd_vault_init(
     }
 
     let vmk_32 = if from_principia {
-        let raw = get_secret_utf8(PRINCIPIA_VMK_SERVICE, PRINCIPIA_VMK_ACCOUNT)?.with_context(
-            || {
+        let raw = get_secret_utf8(PRINCIPIA_VMK_SERVICE, PRINCIPIA_VMK_ACCOUNT)?
+            .with_context(|| {
                 format!(
                     "Principia VMK (`{PRINCIPIA_VMK_SERVICE}/{PRINCIPIA_VMK_ACCOUNT}`) not found in {}",
                     backend_name()
                 )
-            },
-        )?;
+            })?;
         parse_vmk_32(&raw)?
     } else if let Some(v) = stdin_vmk {
         v

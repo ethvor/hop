@@ -209,7 +209,7 @@ pub fn backend_name() -> &'static str {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
-    use security_framework::os::macos::keychain::SecKeychain;
+    use crate::vault_crypto::hex_encode;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
@@ -228,47 +228,102 @@ mod platform {
         Ok(db)
     }
 
-    fn open_local_login_keychain() -> Result<SecKeychain> {
-        let db = local_login_keychain_path()?;
-        SecKeychain::open(&db)
-            .with_context(|| format!("failed opening local Login Keychain {}", db.display()))
+    fn validate_kc_label(val: &str, kind: &str) -> Result<()> {
+        if val.is_empty()
+            || val.len() > 256
+            || !val
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/'))
+        {
+            bail!("invalid macOS Keychain {kind} identifier '{val}'");
+        }
+        Ok(())
     }
 
+    /// Reads from local `login.keychain-db` via Apple-signed `/usr/bin/security` so `hop`
+    /// binary upgrades never break per-CDHash Keychain ACLs and `--from-principia` works cleanly.
     pub fn get_secret(service: &str, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        let _no_ui = SecKeychain::disable_user_interaction()
-            .context("failed disabling macOS Keychain GUI prompts for non-interactive read")?;
-        let kc = open_local_login_keychain()?;
-        match kc.find_generic_password(service, account) {
-            Ok((pw, _item)) => Ok(Some(Zeroizing::new(pw.to_vec()))),
-            Err(err) => {
-                // errSecItemNotFound = -25300
-                if err.code() == -25300 {
-                    Ok(None)
-                } else if err.code() == -25308 {
-                    bail!(
-                        "macOS Login Keychain is locked or denied non-interactive access for '{service}/{account}' (unlock Login Keychain first)"
-                    );
-                } else {
-                    Err(err).with_context(|| {
-                        format!("macOS Keychain lookup failed for '{service}/{account}'")
-                    })
-                }
+        validate_kc_label(service, "service")?;
+        validate_kc_label(account, "account")?;
+        let db = local_login_keychain_path()?;
+        let out = Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", service, "-a", account, "-w"])
+            .arg(&db)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .context("failed invoking /usr/bin/security to read local Login Keychain")?;
+        if out.status.success() {
+            Ok(Some(Zeroizing::new(out.stdout)))
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr);
+            if err.contains("could not be found") {
+                Ok(None)
+            } else if err.contains("User interaction is not allowed") || err.contains("-25308") {
+                bail!(
+                    "macOS Login Keychain is locked or denied non-interactive access for '{service}/{account}' (unlock Login Keychain first)"
+                );
+            } else {
+                bail!(
+                    "macOS Login Keychain lookup failed for '{service}/{account}': {}",
+                    err.trim()
+                )
             }
         }
     }
 
+    /// Writes to local `login.keychain-db` via `/usr/bin/security -i` with `-X <hex>` over stdin
+    /// (zero secret exposure in CLI argv / `ps`, Apple-signed stable ACL across `hop` rebuilds).
     pub fn set_secret(service: &str, account: &str, secret: &[u8]) -> Result<()> {
-        let _no_ui = SecKeychain::disable_user_interaction()
-            .context("failed disabling macOS Keychain GUI prompts for non-interactive write")?;
-        let kc = open_local_login_keychain()?;
-        kc.set_generic_password(service, account, secret)
-            .with_context(|| {
-                format!("failed writing '{service}/{account}' into local Login Keychain")
-            })
+        validate_kc_label(service, "service")?;
+        validate_kc_label(account, "account")?;
+        let db = local_login_keychain_path()?;
+        let db_str = db
+            .to_str()
+            .context("non-UTF-8 macOS Login Keychain path")?;
+        if db_str.contains('"') || db_str.contains('\n') || db_str.contains('\r') {
+            bail!("unsupported characters in Login Keychain path");
+        }
+        let secret_hex = Zeroizing::new(hex_encode(secret));
+        let stdin_cmd = Zeroizing::new(format!(
+            "add-generic-password -U -s {service} -a {account} -X {} \"{db_str}\"\n",
+            secret_hex.as_str()
+        ));
+        let mut child = Command::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed spawning /usr/bin/security -i for local Login Keychain write")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(stdin_cmd.as_bytes())
+                .context("failed piping Keychain command to /usr/bin/security -i")?;
+        }
+        let out = child
+            .wait_with_output()
+            .context("failed waiting for /usr/bin/security -i")?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() || err.contains("returned -") {
+            if err.contains("User interaction is not allowed") || err.contains("-25308") {
+                bail!(
+                    "macOS Login Keychain is locked or denied non-interactive write for '{service}/{account}' (unlock Login Keychain first)"
+                );
+            }
+            bail!(
+                "failed writing '{service}/{account}' into local Login Keychain: {}",
+                err.trim()
+            );
+        }
+        Ok(())
     }
 
     /// Metadata-only existence check (`security find-generic-password` WITHOUT `-w`) — never reads secret bytes.
     pub fn has_secret_metadata(service: &str, account: &str) -> Result<bool> {
+        validate_kc_label(service, "service")?;
+        validate_kc_label(account, "account")?;
         let db = local_login_keychain_path()?;
         let status = Command::new("/usr/bin/security")
             .args(["find-generic-password", "-s", service, "-a", account])
