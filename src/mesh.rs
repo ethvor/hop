@@ -1053,6 +1053,36 @@ fn host_is_pinned(kh_path: &Path, host: &str, port: u16) -> bool {
     false
 }
 
+fn local_ssh_supports_mldsa44() -> bool {
+    Command::new("ssh")
+        .args(["-Q", "key"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.trim() == "ssh-mldsa44-ed25519@openssh.com")
+        })
+}
+
+fn read_identity_pubkey_type(dev: &Device) -> Option<String> {
+    let key_path = dev.expanded_identity_file()?;
+    let pub_path = if key_path.ends_with(".pub") {
+        PathBuf::from(key_path)
+    } else {
+        PathBuf::from(format!("{key_path}.pub"))
+    };
+    let text = fs::read_to_string(pub_path).ok()?;
+    let first = text.lines().find(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('#')
+    })?;
+    first.split_whitespace().next().map(str::to_string)
+}
+
 pub fn cmd_keys_pin(cfg: &HopConfig, device_filter: Option<&str>, replace: bool) -> Result<()> {
     let self_lbl = cfg.self_label();
     let targets: Vec<(&String, &Device)> = match device_filter {
@@ -1081,9 +1111,22 @@ pub fn cmd_keys_pin(cfg: &HopConfig, device_filter: Option<&str>, replace: bool)
     let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
     let mut newly_pinned = 0usize;
     let mut unchanged = 0usize;
+    let supports_mldsa = local_ssh_supports_mldsa44();
+    let scan_types = if supports_mldsa {
+        "mldsa44-ed25519,ed25519"
+    } else {
+        "ed25519"
+    };
 
     let st = Style::stdout();
-    st.header("hop keys pin", Some("ed25519 host key pinning"));
+    st.header(
+        "hop keys pin",
+        Some(if supports_mldsa {
+            "mldsa44-ed25519 + ed25519 host key pinning"
+        } else {
+            "ed25519 host key pinning"
+        }),
+    );
 
     for (alias, dev) in targets {
         let port = dev.ssh_port();
@@ -1100,7 +1143,7 @@ pub fn cmd_keys_pin(cfg: &HopConfig, device_filter: Option<&str>, replace: bool)
         }
         for host in hosts {
             let out = Command::new("ssh-keyscan")
-                .args(["-T", "3", "-p", &port.to_string(), "-t", "ed25519", &host])
+                .args(["-T", "3", "-p", &port.to_string(), "-t", scan_types, &host])
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .output();
@@ -1110,10 +1153,15 @@ pub fn cmd_keys_pin(cfg: &HopConfig, device_filter: Option<&str>, replace: bool)
             let scanned: Vec<String> = String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#') && l.contains("ssh-ed25519"))
+                .filter(|l| {
+                    !l.is_empty()
+                        && !l.starts_with('#')
+                        && (l.contains("ssh-mldsa44-ed25519@openssh.com")
+                            || l.contains("ssh-ed25519"))
+                })
                 .map(str::to_string)
                 .collect();
-            let Some(entry) = scanned.first() else {
+            if scanned.is_empty() {
                 println!(
                     "  {} {}:{} {}",
                     st.dim("·"),
@@ -1122,66 +1170,68 @@ pub fn cmd_keys_pin(cfg: &HopConfig, device_filter: Option<&str>, replace: bool)
                     st.dim("(unreachable)")
                 );
                 continue;
-            };
-            let parts: Vec<&str> = entry.split_whitespace().collect();
-            if parts.len() < 3 {
-                continue;
             }
-            let (host_token, key_type, key_blob) = (parts[0], parts[1], parts[2]);
+            for entry in &scanned {
+                let parts: Vec<&str> = entry.split_whitespace().collect();
+                if parts.len() < 3 {
+                    continue;
+                }
+                let (host_token, key_type, key_blob) = (parts[0], parts[1], parts[2]);
 
-            // Never silently overwrite an existing DIFFERENT pinned key unless --replace is explicit.
-            let mut matched_exact = false;
-            let mut conflict = false;
-            for ln in &lines {
-                let lp: Vec<&str> = ln.split_whitespace().collect();
-                if lp.len() >= 3
-                    && lp[0]
-                        .split(',')
-                        .any(|tok| tok.eq_ignore_ascii_case(host_token))
-                    && lp[1] == key_type
-                {
-                    if lp[2] == key_blob {
-                        matched_exact = true;
-                    } else {
-                        conflict = true;
+                // Never silently overwrite an existing DIFFERENT pinned key unless --replace is explicit.
+                let mut matched_exact = false;
+                let mut conflict = false;
+                for ln in &lines {
+                    let lp: Vec<&str> = ln.split_whitespace().collect();
+                    if lp.len() >= 3
+                        && lp[0]
+                            .split(',')
+                            .any(|tok| tok.eq_ignore_ascii_case(host_token))
+                        && lp[1] == key_type
+                    {
+                        if lp[2] == key_blob {
+                            matched_exact = true;
+                        } else {
+                            conflict = true;
+                        }
                     }
                 }
-            }
 
-            if matched_exact && !conflict {
-                unchanged += 1;
+                if matched_exact && !conflict {
+                    unchanged += 1;
+                    println!(
+                        "  {} {} ({}) -> {}",
+                        st.green("✓"),
+                        st.bold(alias),
+                        short_host(&host),
+                        st.dim(&format!("{key_type} already pinned (matches)"))
+                    );
+                    continue;
+                }
+                if conflict && !replace {
+                    bail!(
+                        "HOST KEY CHANGED for '{alias}' ({host_token}, {key_type})! Refusing to overwrite existing pinned key (possible MITM). Verify out-of-band before re-running with `--replace`."
+                    );
+                }
+
+                lines.retain(|ln| {
+                    let lp: Vec<&str> = ln.split_whitespace().collect();
+                    !(lp.len() >= 3 && lp[0] == host_token && lp[1] == key_type)
+                });
+                lines.push(entry.clone());
+                newly_pinned += 1;
                 println!(
                     "  {} {} ({}) -> {}",
                     st.green("✓"),
                     st.bold(alias),
                     short_host(&host),
-                    st.dim("already pinned (matches)")
-                );
-                continue;
-            }
-            if conflict && !replace {
-                bail!(
-                    "HOST KEY CHANGED for '{alias}' ({host_token})! Refusing to overwrite existing pinned ssh-ed25519 key (possible MITM). Verify out-of-band before re-running with `--replace`."
+                    if conflict {
+                        st.yellow(&format!("{key_type} replaced (--replace)"))
+                    } else {
+                        st.green(&format!("{key_type} pinned"))
+                    }
                 );
             }
-
-            lines.retain(|ln| {
-                let lp: Vec<&str> = ln.split_whitespace().collect();
-                !(lp.len() >= 3 && lp[0] == host_token && lp[1] == key_type)
-            });
-            lines.push(entry.clone());
-            newly_pinned += 1;
-            println!(
-                "  {} {} ({}) -> {}",
-                st.green("✓"),
-                st.bold(alias),
-                short_host(&host),
-                if conflict {
-                    st.yellow("ssh-ed25519 replaced (--replace)")
-                } else {
-                    st.green("ssh-ed25519 pinned")
-                }
-            );
         }
     }
 
@@ -1190,7 +1240,7 @@ pub fn cmd_keys_pin(cfg: &HopConfig, device_filter: Option<&str>, replace: bool)
         rendered.push('\n');
         write_secret_file(&kh_path, &rendered, true)?;
         println!(
-            "\nPinned {newly_pinned} new Ed25519 host key(s) in {} ({unchanged} already matched).",
+            "\nPinned {newly_pinned} new PQ/Ed25519 host key(s) in {} ({unchanged} already matched).",
             kh_path.display()
         );
     } else if unchanged > 0 {
@@ -1288,6 +1338,8 @@ pub fn cmd_doctor(cfg: &HopConfig, as_json: bool) -> Result<()> {
     let mut inner_count = 0usize;
     let mut inner_with_psk = 0usize;
     let mut outer_count = 0usize;
+    let mut mldsa_identities = 0usize;
+    let local_mldsa = local_ssh_supports_mldsa44();
 
     for (alias, dev) in &cfg.devices {
         let is_self = alias == &self_lbl;
@@ -1296,6 +1348,37 @@ pub fn cmd_doctor(cfg: &HopConfig, as_json: bool) -> Result<()> {
             inner_count += 1;
         } else {
             outer_count += 1;
+        }
+
+        if !is_self
+            && let Some(key_alg) = read_identity_pubkey_type(dev)
+        {
+            if key_alg == "ssh-mldsa44-ed25519@openssh.com" {
+                mldsa_identities += 1;
+            } else if key_alg == "ssh-rsa" {
+                findings.push(DoctorFinding {
+                    severity: "HIGH".into(),
+                    code: "HOP-DEV-RSA-KEY".into(),
+                    target: alias.clone(),
+                    message: format!("device '{alias}' uses banned legacy ssh-rsa identity key"),
+                    remediation: format!(
+                        "Replace with ssh-mldsa44-ed25519@openssh.com (OpenSSH >= 10.5) or wg-hop-wrapped ed25519 on [devices.{alias}]"
+                    ),
+                });
+            } else if key_alg == "ssh-ed25519"
+                && local_mldsa
+                && (!is_inner || !cfg.security.require_inner_mesh)
+            {
+                findings.push(DoctorFinding {
+                    severity: "INFO".into(),
+                    code: "HOP-DEV-STANDALONE-ED25519".into(),
+                    target: alias.clone(),
+                    message: format!(
+                        "device '{alias}' uses standalone ssh-ed25519 identity without fail-closed wg-hop PSK wrapping"
+                    ),
+                    remediation: "Use ssh-mldsa44-ed25519@openssh.com on OpenSSH >= 10.5 targets or enable wg-hop + require_inner_mesh=true for < 10.5 inner targets".into(),
+                });
+            }
         }
 
         if dev.use_et == Some(true) {
@@ -1406,6 +1489,8 @@ pub fn cmd_doctor(cfg: &HopConfig, as_json: bool) -> Result<()> {
             "schema": "hop.doctor/v1",
             "self_device": self_lbl,
             "security": cfg.security,
+            "local_mldsa44_support": local_mldsa,
+            "mldsa44_identities": mldsa_identities,
             "inner_devices": inner_count,
             "inner_psk_ready": inner_with_psk,
             "outer_devices": outer_count,
@@ -1422,17 +1507,17 @@ pub fn cmd_doctor(cfg: &HopConfig, as_json: bool) -> Result<()> {
     );
     println!();
     println!(
-        "  SSH KEX: {}   Host keys: {}   ForwardAgent: {}   Inner PSK mesh: {}",
+        "  SSH KEX: {}   ML-DSA-44 auth: {}   Host keys: {}   Inner PSK mesh: {}",
         st.cyan(&cfg.security.kex_policy),
+        if local_mldsa {
+            st.green(&format!("supported ({mldsa_identities} peer(s))"))
+        } else {
+            st.dim("client < 10.5")
+        },
         if cfg.security.strict_host_keys {
             st.green("strict (pinned)")
         } else {
             st.yellow("accept-new")
-        },
-        if cfg.security.forward_agent {
-            st.red("ENABLED")
-        } else {
-            st.green("disabled")
         },
         if cfg.security.require_inner_mesh {
             st.green("REQUIRED (fail-closed)")
