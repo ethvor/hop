@@ -339,16 +339,19 @@ fn validate_rosenpass_strict(rp_bin: &Path, toml_path: &Path) -> Result<()> {
         .context("failed executing rosenpass validate")?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    // Note: rosenpass 0.2.3 can print errors and still exit 0; require explicit pass phrase + empty stderr!
-    if !out.status.success()
-        || !stderr.trim().is_empty()
-        || !stdout.contains("passed all logical checks")
-    {
+    let combined = format!("{stdout}\n{stderr}");
+    // Note: rosenpass 0.2.3 prints validate output to stderr and can exit 0 on schema errors;
+    // require BOTH explicit success markers and zero failure markers.
+    let ok_schema = combined.contains("is valid TOML and conforms to the expected schema");
+    let ok_logic = combined.contains("passed all logical checks");
+    let has_err = combined.to_ascii_lowercase().contains("error")
+        || combined.to_ascii_lowercase().contains("does not exist")
+        || combined.to_ascii_lowercase().contains("invalid");
+    if !out.status.success() || !ok_schema || !ok_logic || has_err {
         bail!(
-            "rosenpass validate rejected {}: stdout='{}' stderr='{}'",
+            "rosenpass validate rejected {}: {}",
             toml_path.display(),
-            stdout.trim(),
-            stderr.trim()
+            combined.trim()
         );
     }
     Ok(())
