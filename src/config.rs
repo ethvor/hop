@@ -1023,6 +1023,77 @@ impl Device {
     }
 }
 
+/// When running under `sudo` as root, resolves the invoking caller's home directory
+/// strictly from `SUDO_UID` / `SUDO_USER` cross-checked against the OS account database.
+#[cfg(unix)]
+pub fn invoking_user_home() -> Option<PathBuf> {
+    let sudo_user = env::var("SUDO_USER").ok()?;
+    let sudo_uid = env::var("SUDO_UID").ok()?;
+    let user = sudo_user.trim();
+    let uid_str = sudo_uid.trim();
+    if user.is_empty()
+        || user.len() > 64
+        || user == "root"
+        || uid_str.is_empty()
+        || uid_str == "0"
+        || !uid_str.bytes().all(|b| b.is_ascii_digit())
+        || !user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let uid_out = std::process::Command::new("/usr/bin/dscl")
+            .args([".", "-read", &format!("/Users/{user}"), "UniqueID"])
+            .output()
+            .ok()?;
+        if !uid_out.status.success() {
+            return None;
+        }
+        let actual_uid = String::from_utf8_lossy(&uid_out.stdout)
+            .strip_prefix("UniqueID:")?
+            .trim()
+            .to_string();
+        if actual_uid != uid_str {
+            return None;
+        }
+        let out = std::process::Command::new("/usr/bin/dscl")
+            .args([".", "-read", &format!("/Users/{user}"), "NFSHomeDirectory"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let dir = text.strip_prefix("NFSHomeDirectory:")?.trim();
+        let p = PathBuf::from(dir);
+        let meta = fs::symlink_metadata(&p).ok()?;
+        (meta.is_dir() && !meta.file_type().is_symlink()).then_some(p)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let raw = fs::read_to_string("/etc/passwd").ok()?;
+        for line in raw.lines() {
+            let cols: Vec<&str> = line.split(':').collect();
+            if cols.len() >= 6 && cols[0] == user && cols[2] == uid_str {
+                let p = PathBuf::from(cols[5]);
+                let meta = fs::symlink_metadata(&p).ok()?;
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(not(unix))]
+pub fn invoking_user_home() -> Option<PathBuf> {
+    None
+}
+
 pub fn config_path() -> Result<PathBuf> {
     if let Ok(val) = env::var("HOP_CONFIG")
         && !val.trim().is_empty()
@@ -1031,6 +1102,54 @@ pub fn config_path() -> Result<PathBuf> {
     }
     let home = dirs::home_dir().context("could not resolve home directory")?;
     Ok(home.join(".config").join("hop").join("devices.toml"))
+}
+
+/// Scoped config loader ONLY for `hop mesh daemon` operations when invoked via `sudo`.
+/// Rejects symlinks on `devices.toml` and returns both the parsed config and its resolved mesh directory.
+pub fn load_config_for_mesh_daemon() -> Result<(HopConfig, PathBuf)> {
+    let primary = config_path()?;
+    let resolved = if primary.exists() {
+        primary
+    } else if let Some(sudo_home) = invoking_user_home() {
+        let cand = sudo_home.join(".config").join("hop").join("devices.toml");
+        if cand.exists() { cand } else { primary }
+    } else {
+        primary
+    };
+    let meta = fs::symlink_metadata(&resolved).with_context(|| {
+        format!(
+            "hop config not found at {}. Create it with [devices.<alias>] entries.",
+            resolved.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!(
+            "refusing non-regular or symlink hop config at {}",
+            resolved.display()
+        );
+    }
+    let raw = fs::read_to_string(&resolved)
+        .with_context(|| format!("failed reading {}", resolved.display()))?;
+    let cfg: HopConfig =
+        toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", resolved.display()))?;
+    let mesh_root = resolved
+        .parent()
+        .context("could not resolve hop config directory")?
+        .join("mesh");
+    Ok((cfg, mesh_root))
+}
+
+pub fn mesh_psk_path_in(mesh_root: &Path, node_a: &str, node_b: &str) -> PathBuf {
+    let (first, second) = if node_a <= node_b {
+        (node_a, node_b)
+    } else {
+        (node_b, node_a)
+    };
+    let enc_a = encode_alias_component(first);
+    let enc_b = encode_alias_component(second);
+    mesh_root
+        .join("psks")
+        .join(format!("{enc_a}--{enc_b}.psk"))
 }
 
 pub fn hop_config_dir() -> Result<PathBuf> {

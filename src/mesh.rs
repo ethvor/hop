@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -8,15 +8,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 use crate::config::{
     Device, DeviceTier, HopConfig, classify_host_transport_with_cfg, ip_in_cidr, lookup, mesh_dir,
-    mesh_psk_path, parse_cidr, parse_cloudflare_host, validate_wg_interface_name,
+    mesh_psk_path, mesh_psk_path_in, parse_cidr, parse_cloudflare_host, validate_wg_interface_name,
 };
+use crate::mesh_daemon::probe_mesh_daemon_state;
 use crate::ui::{Align, Style, Table, short_host};
 
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> Result<()> {
+pub(crate) fn set_mode(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
         .with_context(|| format!("failed setting mode {:o} on {}", mode, path.display()))
@@ -416,26 +418,120 @@ fn resolve_peer_endpoint(dev: &Device, default_port: u16) -> Result<Option<(Stri
 }
 
 #[derive(Serialize)]
-struct RosenpassConfigFile {
-    secret_key: String,
-    public_key: String,
-    listen: Vec<String>,
-    peers: Vec<RosenpassPeerEntry>,
+pub(crate) struct RosenpassConfigFile {
+    pub(crate) secret_key: String,
+    pub(crate) public_key: String,
+    pub(crate) listen: Vec<String>,
+    pub(crate) peers: Vec<RosenpassPeerEntry>,
 }
 
 #[derive(Serialize)]
-struct RosenpassPeerEntry {
-    public_key: String,
-    pre_shared_key: String,
+pub(crate) struct RosenpassPeerEntry {
+    pub(crate) public_key: String,
+    pub(crate) pre_shared_key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    endpoint: Option<String>,
-    device: String,
-    peer: String,
+    pub(crate) endpoint: Option<String>,
+    pub(crate) device: String,
+    pub(crate) peer: String,
 }
 
-pub fn cmd_mesh_render(cfg: &HopConfig, out_path: Option<&str>) -> Result<()> {
-    let self_lbl = require_local_inner(cfg)?;
-    let iface = validate_wg_interface_name(&cfg.mesh.interface)?;
+pub(crate) struct RosenpassPeerPlan {
+    pub(crate) clean_alias: String,
+    pub(crate) src_pk_path: PathBuf,
+    pub(crate) src_psk_path: PathBuf,
+    pub(crate) psk_filename: String,
+    /// Exact validated base64 PSK bytes read ONCE and shared between WireGuard and Rosenpass.
+    pub(crate) psk_content: Zeroizing<String>,
+    pub(crate) endpoint: Option<String>,
+    pub(crate) wg_pubkey: String,
+}
+
+pub(crate) struct RosenpassPlan {
+    pub(crate) src_sk_path: PathBuf,
+    pub(crate) src_pk_path: PathBuf,
+    pub(crate) listen: Vec<String>,
+    pub(crate) peers: Vec<RosenpassPeerPlan>,
+}
+
+pub(crate) struct MeshRenderPlan {
+    pub(crate) self_lbl: String,
+    pub(crate) iface: String,
+    #[cfg(target_os = "macos")]
+    pub(crate) self_ip: IpAddr,
+    #[cfg(target_os = "macos")]
+    pub(crate) prefix_len: u8,
+    #[cfg(target_os = "macos")]
+    pub(crate) peer_ips: Vec<IpAddr>,
+    pub(crate) included_peers: usize,
+    pub(crate) wg_quick_conf: Zeroizing<String>,
+    #[cfg(target_os = "macos")]
+    pub(crate) wg_only_conf: Zeroizing<String>,
+    pub(crate) rosenpass: Option<RosenpassPlan>,
+}
+
+fn validate_safe_alias_filename(alias: &str) -> Result<String> {
+    let s = alias.trim();
+    if s.is_empty()
+        || s.len() > 64
+        || s == "."
+        || s == ".."
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        bail!("device alias '{alias}' contains invalid characters for mesh/Rosenpass filenames");
+    }
+    Ok(s.to_string())
+}
+
+/// Reads a non-symlink regular file once via a single open descriptor (re-verifying regular file on fstat).
+pub(crate) fn read_regular_file_once(path: &Path, label: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("missing {label} at {}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!(
+            "refusing {label} at {} (must be a regular file, not a symlink)",
+            path.display()
+        );
+    }
+    let mut file = File::open(path)
+        .with_context(|| format!("failed opening {label} at {}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .with_context(|| format!("failed fstat on {label} at {}", path.display()))?;
+    if !fmeta.is_file() {
+        bail!("refusing non-regular {label} at {}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
+            bail!(
+                "{label} at {} changed during open (possible symlink race)",
+                path.display()
+            );
+        }
+    }
+    let mut buf = Zeroizing::new(Vec::new());
+    file.read_to_end(&mut buf)
+        .with_context(|| format!("failed reading {label} at {}", path.display()))?;
+    Ok(buf)
+}
+
+fn read_regular_utf8_once(path: &Path, label: &str) -> Result<Zeroizing<String>> {
+    let bytes = read_regular_file_once(path, label)?;
+    let s = String::from_utf8(bytes.to_vec())
+        .with_context(|| format!("non-UTF-8 {label} at {}", path.display()))?;
+    Ok(Zeroizing::new(s))
+}
+
+pub(crate) fn build_mesh_plan(
+    cfg: &HopConfig,
+    mesh_root: &Path,
+    allow_empty_peers: bool,
+) -> Result<MeshRenderPlan> {
+    let self_lbl = validate_safe_alias_filename(&require_local_inner(cfg)?)?;
+    let iface = validate_wg_interface_name(&cfg.mesh.interface)?.to_string();
     let (subnet_net, prefix_len) = parse_cidr(&cfg.mesh.subnet)?;
     let listen_port = cfg.mesh.listen_port;
     if listen_port == 0 {
@@ -455,17 +551,9 @@ pub fn cmd_mesh_render(cfg: &HopConfig, out_path: Option<&str>) -> Result<()> {
         );
     }
 
-    let dir = mesh_dir()?;
-    let priv_path = dir.join("private.key");
-    let privkey = fs::read_to_string(&priv_path)
-        .with_context(|| {
-            format!(
-                "missing local WireGuard private key at {} (run `hop mesh init` first)",
-                priv_path.display()
-            )
-        })?
-        .trim()
-        .to_string();
+    let priv_path = mesh_root.join("private.key");
+    let priv_raw = read_regular_utf8_once(&priv_path, "local WireGuard private key")?;
+    let privkey = Zeroizing::new(priv_raw.trim().to_string());
     if !is_valid_wg_key(&privkey) {
         bail!("malformed private key at {}", priv_path.display());
     }
@@ -474,7 +562,7 @@ pub fn cmd_mesh_render(cfg: &HopConfig, out_path: Option<&str>) -> Result<()> {
         .as_deref()
         .and_then(decode_wg_key)
         .or_else(|| {
-            fs::read_to_string(dir.join("public.key"))
+            read_regular_utf8_once(&mesh_root.join("public.key"), "local WireGuard public key")
                 .ok()
                 .and_then(|s| decode_wg_key(&s))
         });
@@ -497,16 +585,24 @@ pub fn cmd_mesh_render(cfg: &HopConfig, out_path: Option<&str>) -> Result<()> {
         seen_pubkeys.insert(pk);
     }
 
-    let mut conf = String::new();
-    conf.push_str("# Generated by `hop mesh render` — Zero-Trust Inner Hopnet (WireGuard + pairwise 256-bit PSK)\n");
-    conf.push_str(&format!("# Local node: {self_lbl} ({self_ip}/{prefix_len})\n\n"));
-    conf.push_str("[Interface]\n");
-    conf.push_str(&format!("Address = {self_ip}/{prefix_len}\n"));
-    conf.push_str(&format!("ListenPort = {listen_port}\n"));
-    conf.push_str(&format!("PrivateKey = {privkey}\n"));
+    let mut wg_quick_conf = Zeroizing::new(String::new());
+    wg_quick_conf.push_str("# Generated by `hop mesh render` — Zero-Trust Inner Hopnet (WireGuard + pairwise 256-bit PSK)\n");
+    wg_quick_conf.push_str(&format!("# Local node: {self_lbl} ({self_ip}/{prefix_len})\n\n"));
+    wg_quick_conf.push_str("[Interface]\n");
+    wg_quick_conf.push_str(&format!("Address = {self_ip}/{prefix_len}\n"));
+    wg_quick_conf.push_str(&format!("ListenPort = {listen_port}\n"));
+    wg_quick_conf.push_str(&format!("PrivateKey = {}\n", privkey.as_str()));
+
+    #[cfg(target_os = "macos")]
+    let mut wg_only_conf = Zeroizing::new(format!(
+        "[Interface]\nListenPort = {listen_port}\nPrivateKey = {}\n",
+        privkey.as_str()
+    ));
 
     let mut included_peers = 0usize;
-    let mut rp_peers: Vec<RosenpassPeerEntry> = Vec::new();
+    #[cfg(target_os = "macos")]
+    let mut peer_ips: Vec<IpAddr> = Vec::new();
+    let mut rp_peers: Vec<RosenpassPeerPlan> = Vec::new();
     let mut has_v4_ep = false;
     let mut has_v6_ep = false;
 
@@ -550,16 +646,12 @@ pub fn cmd_mesh_render(cfg: &HopConfig, out_path: Option<&str>) -> Result<()> {
         if !seen_pubkeys.insert(pubkey_bytes) {
             bail!("duplicate WireGuard `mesh_pubkey` detected on '{alias}'");
         }
-        let psk_path = mesh_psk_path(&self_lbl, alias)?;
-        let psk = fs::read_to_string(&psk_path)
-            .with_context(|| {
-                format!(
-                    "missing pairwise 256-bit PSK for {self_lbl} <-> {alias} at {} (run `hop mesh psk {alias}`)",
-                    psk_path.display()
-                )
-            })?
-            .trim()
-            .to_string();
+        let psk_path = mesh_psk_path_in(mesh_root, &self_lbl, alias);
+        let psk_raw = read_regular_utf8_once(
+            &psk_path,
+            &format!("pairwise 256-bit PSK for {self_lbl} <-> {alias}"),
+        )?;
+        let psk = Zeroizing::new(psk_raw.trim().to_string());
         if !is_valid_wg_key(&psk) {
             bail!("malformed or all-zero pairwise PSK at {}", psk_path.display());
         }
@@ -569,12 +661,12 @@ pub fn cmd_mesh_render(cfg: &HopConfig, out_path: Option<&str>) -> Result<()> {
             IpAddr::V6(v6) => format!("{v6}/128"),
         };
 
-        let clean_alias = alias.replace(['\r', '\n'], "_");
-        conf.push_str(&format!("\n# Inner peer: {clean_alias}\n"));
-        conf.push_str("[Peer]\n");
-        conf.push_str(&format!("PublicKey = {pubkey_raw}\n"));
-        conf.push_str(&format!("PresharedKey = {psk}\n"));
-        conf.push_str(&format!("AllowedIPs = {allowed}\n"));
+        let clean_alias = validate_safe_alias_filename(alias)?;
+        let mut peer_block = Zeroizing::new(String::new());
+        peer_block.push_str("\n[Peer]\n");
+        peer_block.push_str(&format!("PublicKey = {pubkey_raw}\n"));
+        peer_block.push_str(&format!("PresharedKey = {}\n", psk.as_str()));
+        peer_block.push_str(&format!("AllowedIPs = {allowed}\n"));
         let endpoint_parsed = resolve_peer_endpoint(dev, listen_port)?;
         if let Some((ref host, port)) = endpoint_parsed {
             if host.parse::<Ipv6Addr>().is_ok() {
@@ -582,11 +674,20 @@ pub fn cmd_mesh_render(cfg: &HopConfig, out_path: Option<&str>) -> Result<()> {
             } else {
                 has_v4_ep = true;
             }
-            conf.push_str(&format!("Endpoint = {}\n", format_host_port(host, port)));
+            peer_block.push_str(&format!("Endpoint = {}\n", format_host_port(host, port)));
         }
         if keepalive > 0 {
-            conf.push_str(&format!("PersistentKeepalive = {keepalive}\n"));
+            peer_block.push_str(&format!("PersistentKeepalive = {keepalive}\n"));
         }
+
+        wg_quick_conf.push_str(&format!("\n# Inner peer: {clean_alias}"));
+        wg_quick_conf.push_str(&peer_block);
+        #[cfg(target_os = "macos")]
+        {
+            wg_only_conf.push_str(&peer_block);
+            peer_ips.push(peer_ip);
+        }
+
         included_peers += 1;
 
         if cfg.mesh.rosenpass {
@@ -599,53 +700,114 @@ pub fn cmd_mesh_render(cfg: &HopConfig, out_path: Option<&str>) -> Result<()> {
                 }
                 None => None,
             };
-            let rt_iface =
-                resolve_wg_runtime_interface(cfg, iface).unwrap_or_else(|| iface.to_string());
-            rp_peers.push(RosenpassPeerEntry {
-                public_key: dir.join(format!("rosenpass-{clean_alias}.pk")).display().to_string(),
-                pre_shared_key: psk_path.display().to_string(),
+            let psk_filename = psk_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("invalid PSK filename")?
+                .to_string();
+            rp_peers.push(RosenpassPeerPlan {
+                clean_alias: clean_alias.clone(),
+                src_pk_path: mesh_root.join(format!("rosenpass-{clean_alias}.pk")),
+                src_psk_path: psk_path,
+                psk_filename,
+                psk_content: Zeroizing::new(format!("{}\n", psk.as_str())),
                 endpoint: rp_ep,
-                device: rt_iface,
-                peer: pubkey_raw.to_string(),
+                wg_pubkey: pubkey_raw.to_string(),
             });
         }
     }
 
-    if included_peers == 0 {
+    if included_peers == 0 && !allow_empty_peers {
         bail!(
             "no inner peers configured with both `mesh_ip` and `mesh_pubkey` (add inner peers in devices.toml first)"
         );
     }
 
+    let rosenpass = rp_local_port.map(|rp_port| {
+        let mut listeners = Vec::new();
+        // On Linux dual-stack sockets (bindv6only=0), binding BOTH 0.0.0.0 and [::] on the same port fails EADDRINUSE.
+        let linux_dual_stack = cfg!(target_os = "linux")
+            && has_v6_ep
+            && fs::read_to_string("/proc/sys/net/ipv6/bindv6only")
+                .ok()
+                .is_none_or(|s| s.trim() == "0");
+        if linux_dual_stack {
+            listeners.push(format!("[::]:{rp_port}"));
+        } else {
+            if has_v4_ep || !has_v6_ep {
+                listeners.push(format!("0.0.0.0:{rp_port}"));
+            }
+            if has_v6_ep {
+                listeners.push(format!("[::]:{rp_port}"));
+            }
+        }
+        RosenpassPlan {
+            src_sk_path: mesh_root.join("rosenpass.sk"),
+            src_pk_path: mesh_root.join("rosenpass.pk"),
+            listen: listeners,
+            peers: rp_peers,
+        }
+    });
+
+    Ok(MeshRenderPlan {
+        self_lbl,
+        iface,
+        #[cfg(target_os = "macos")]
+        self_ip,
+        #[cfg(target_os = "macos")]
+        prefix_len,
+        #[cfg(target_os = "macos")]
+        peer_ips,
+        included_peers,
+        wg_quick_conf,
+        #[cfg(target_os = "macos")]
+        wg_only_conf,
+        rosenpass,
+    })
+}
+
+pub fn cmd_mesh_render(cfg: &HopConfig, out_path: Option<&str>) -> Result<()> {
+    let dir = mesh_dir()?;
+    let plan = build_mesh_plan(cfg, &dir, false)?;
+    let iface = &plan.iface;
+
     let (target_path, chmod_parent) = match out_path {
         Some(p) => (PathBuf::from(p), false),
         None => (dir.join(format!("{iface}.conf")), true),
     };
-    write_secret_file(&target_path, &conf, chmod_parent)?;
+    write_secret_file(&target_path, &plan.wg_quick_conf, chmod_parent)?;
 
     let st = Style::stdout();
     st.header(
         "hop mesh render",
-        Some(&format!("{self_lbl} -> {included_peers} inner peer(s)")),
+        Some(&format!(
+            "{} -> {} inner peer(s)",
+            plan.self_lbl, plan.included_peers
+        )),
     );
     println!(
         "  wrote WireGuard config (0600): {}",
         st.green(&target_path.display().to_string())
     );
 
-    if let Some(rp_port) = rp_local_port {
-        let mut listeners = Vec::new();
-        if has_v4_ep || !has_v6_ep {
-            listeners.push(format!("0.0.0.0:{rp_port}"));
-        }
-        if has_v6_ep {
-            listeners.push(format!("[::]:{rp_port}"));
-        }
+    if let Some(ref rp) = plan.rosenpass {
+        let rt_iface =
+            resolve_wg_runtime_interface(cfg, iface).unwrap_or_else(|| iface.to_string());
         let rp_doc = RosenpassConfigFile {
-            secret_key: dir.join("rosenpass.sk").display().to_string(),
-            public_key: dir.join("rosenpass.pk").display().to_string(),
-            listen: listeners,
-            peers: rp_peers,
+            secret_key: rp.src_sk_path.display().to_string(),
+            public_key: rp.src_pk_path.display().to_string(),
+            listen: rp.listen.clone(),
+            peers: rp
+                .peers
+                .iter()
+                .map(|p| RosenpassPeerEntry {
+                    public_key: p.src_pk_path.display().to_string(),
+                    pre_shared_key: p.src_psk_path.display().to_string(),
+                    endpoint: p.endpoint.clone(),
+                    device: rt_iface.clone(),
+                    peer: p.wg_pubkey.clone(),
+                })
+                .collect(),
         };
         let rp_text = toml::to_string_pretty(&rp_doc)?;
         let rp_path = dir.join("rosenpass.toml");
@@ -657,30 +819,16 @@ pub fn cmd_mesh_render(cfg: &HopConfig, out_path: Option<&str>) -> Result<()> {
     }
 
     println!();
-    if cfg!(target_os = "macos") {
-        st.note(
-            2,
-            &format!(
-                "To activate on macOS: import {} into the WireGuard app, or run: sudo install -d -m 700 /opt/homebrew/etc/wireguard && sudo install -m 600 {} /opt/homebrew/etc/wireguard/{iface}.conf && sudo wg-quick up {iface}",
-                target_path.display(),
-                target_path.display()
-            ),
-        );
-    } else {
-        st.note(
-            2,
-            &format!(
-                "To activate on Linux: sudo install -m 600 {} /etc/wireguard/{iface}.conf && sudo systemctl enable --now wg-quick@{iface}",
-                target_path.display()
-            ),
-        );
-    }
+    st.note(
+        2,
+        "To install & auto-start as a root-owned system daemon: sudo hop mesh daemon install",
+    );
     Ok(())
 }
 
 /// On macOS, `wg-quick` maps `<iface>` to `utunN` via `/var/run/wireguard/<iface>.name` (0400 root-only).
 /// When running unprivileged, falls back to matching the exact `utunN` interface assigned `self`'s `mesh_ip` via `ifconfig`.
-fn resolve_wg_runtime_interface(cfg: &HopConfig, logical_iface: &str) -> Option<String> {
+pub(crate) fn resolve_wg_runtime_interface(cfg: &HopConfig, logical_iface: &str) -> Option<String> {
     if cfg!(target_os = "macos") {
         let map_path = Path::new("/var/run/wireguard").join(format!("{logical_iface}.name"));
         if let Ok(raw) = fs::read_to_string(map_path) {
@@ -937,13 +1085,19 @@ struct MeshPeerStatus {
 pub fn cmd_mesh_status(cfg: &HopConfig, as_json: bool) -> Result<()> {
     let self_lbl = cfg.self_label();
     let iface = validate_wg_interface_name(&cfg.mesh.interface)?;
+    let detected_rt = resolve_wg_runtime_interface(cfg, iface);
     let (runtime_up, runtime_iface, runtime_peers) = match read_wg_runtime(cfg, iface) {
         WgDumpResult::Available {
             runtime_iface,
             peers,
         } => (true, Some(runtime_iface), peers),
-        WgDumpResult::Unavailable => (false, None, BTreeMap::new()),
+        WgDumpResult::Unavailable => (
+            false,
+            detected_rt.filter(|r| r != iface),
+            BTreeMap::new(),
+        ),
     };
+    let daemon = probe_mesh_daemon_state(iface, cfg.mesh.rosenpass);
 
     let mut inner_peers = Vec::new();
     let mut outer_peers = Vec::new();
@@ -993,6 +1147,7 @@ pub fn cmd_mesh_status(cfg: &HopConfig, as_json: bool) -> Result<()> {
             "require_inner_mesh": cfg.security.require_inner_mesh,
             "rosenpass": cfg.mesh.rosenpass,
             "runtime_visible": runtime_up,
+            "daemon": daemon,
             "inner_peers": inner_peers,
             "outer_excluded": outer_peers,
         });
@@ -1017,7 +1172,22 @@ pub fn cmd_mesh_status(cfg: &HopConfig, as_json: bool) -> Result<()> {
     } else {
         st.yellow("STAGED (inner PSK preferred, outer fallback allowed)")
     };
-    println!("  policy: {mode}   kex: {}", st.cyan(&cfg.security.kex_policy));
+    println!(
+        "  policy: {mode}   kex: {}   rosenpass: {}   daemon: {}",
+        st.cyan(&cfg.security.kex_policy),
+        if cfg.mesh.rosenpass {
+            st.green("on")
+        } else {
+            st.dim("off")
+        },
+        if daemon.running {
+            st.green(&daemon.summary)
+        } else if daemon.installed {
+            st.yellow(&daemon.summary)
+        } else {
+            st.dim(&daemon.summary)
+        }
+    );
     println!();
 
     let mut tbl = Table::new(

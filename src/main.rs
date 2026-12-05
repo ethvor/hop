@@ -5,6 +5,7 @@ mod connect;
 mod graph;
 mod hopnet;
 mod mesh;
+mod mesh_daemon;
 mod serve;
 mod ui;
 mod vault;
@@ -14,7 +15,7 @@ mod vault_store;
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
-use crate::config::load_config;
+use crate::config::{load_config, load_config_for_mesh_daemon};
 use crate::serve::{FleetServerAddOptions, ServeUpOptions};
 
 #[derive(Parser)]
@@ -286,6 +287,21 @@ enum MeshAction {
     },
     /// Show inner PSK mesh posture, live WireGuard handshakes, and excluded outer-tier nodes
     Status,
+    /// Install, remove, or inspect the system daemon (macOS LaunchDaemon / Linux systemd) for `wg-hop` + Rosenpass
+    Daemon {
+        #[command(subcommand)]
+        action: MeshDaemonAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum MeshDaemonAction {
+    /// Install & start a root-owned system daemon (LaunchDaemon on macOS, systemd on Linux) for `wg-hop` + Rosenpass
+    Install,
+    /// Stop and remove the installed `wg-hop` + Rosenpass system daemon (preserves ~/.config/hop/mesh keys)
+    Uninstall,
+    /// Show whether the system daemon is installed and running
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -442,6 +458,20 @@ enum DaemonAction {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    // Scoped SUDO_USER config fallback ONLY for `hop mesh daemon` (never for arbitrary subcommands).
+    if let Commands::Mesh {
+        action: MeshAction::Daemon { action },
+    } = cli.command
+    {
+        let (cfg, mesh_root) = load_config_for_mesh_daemon()?;
+        return match action {
+            MeshDaemonAction::Install => mesh_daemon::cmd_mesh_daemon_install(&cfg, &mesh_root),
+            MeshDaemonAction::Uninstall => mesh_daemon::cmd_mesh_daemon_uninstall(&cfg),
+            MeshDaemonAction::Status => mesh_daemon::cmd_mesh_daemon_status(&cfg, cli.json),
+        };
+    }
+
     let cfg = load_config()?;
 
     match cli.command {
@@ -582,6 +612,7 @@ fn main() -> Result<()> {
             MeshAction::ImportPsk { peer } => mesh::cmd_mesh_import_psk(&cfg, &peer)?,
             MeshAction::Render { out } => mesh::cmd_mesh_render(&cfg, out.as_deref())?,
             MeshAction::Status => mesh::cmd_mesh_status(&cfg, cli.json)?,
+            MeshAction::Daemon { .. } => unreachable!("handled before global config load"),
         },
         Commands::Keys { action } => match action {
             KeysAction::Pin { device, replace } => {
