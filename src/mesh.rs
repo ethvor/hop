@@ -599,7 +599,8 @@ pub fn cmd_mesh_render(cfg: &HopConfig, out_path: Option<&str>) -> Result<()> {
                 }
                 None => None,
             };
-            let rt_iface = resolve_wg_runtime_interface(iface).unwrap_or_else(|| iface.to_string());
+            let rt_iface =
+                resolve_wg_runtime_interface(cfg, iface).unwrap_or_else(|| iface.to_string());
             rp_peers.push(RosenpassPeerEntry {
                 public_key: dir.join(format!("rosenpass-{clean_alias}.pk")).display().to_string(),
                 pre_shared_key: psk_path.display().to_string(),
@@ -677,8 +678,9 @@ pub fn cmd_mesh_render(cfg: &HopConfig, out_path: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// On macOS, `wg-quick` maps `<iface>` to `utunN` via `/var/run/wireguard/<iface>.name`.
-fn resolve_wg_runtime_interface(logical_iface: &str) -> Option<String> {
+/// On macOS, `wg-quick` maps `<iface>` to `utunN` via `/var/run/wireguard/<iface>.name` (0400 root-only).
+/// When running unprivileged, falls back to matching the exact `utunN` interface assigned `self`'s `mesh_ip` via `ifconfig`.
+fn resolve_wg_runtime_interface(cfg: &HopConfig, logical_iface: &str) -> Option<String> {
     if cfg!(target_os = "macos") {
         let map_path = Path::new("/var/run/wireguard").join(format!("{logical_iface}.name"));
         if let Ok(raw) = fs::read_to_string(map_path) {
@@ -688,6 +690,37 @@ fn resolve_wg_runtime_interface(logical_iface: &str) -> Option<String> {
                 && num.bytes().all(|b| b.is_ascii_digit())
             {
                 return Some(trimmed.to_string());
+            }
+        }
+        if let Some(self_ip) = cfg
+            .devices
+            .get(&cfg.self_label())
+            .and_then(|d| d.parsed_mesh_ip().ok().flatten())
+            && let Ok(out) = Command::new("/sbin/ifconfig")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            && out.status.success()
+        {
+            let needle = match self_ip {
+                IpAddr::V4(v4) => format!("inet {v4} "),
+                IpAddr::V6(v6) => format!("inet6 {v6}"),
+            };
+            let mut cur_utun: Option<String> = None;
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if !line.starts_with('\t') && !line.starts_with(' ') {
+                    cur_utun = line
+                        .split(':')
+                        .next()
+                        .map(str::trim)
+                        .filter(|name| {
+                            name.strip_prefix("utun")
+                                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                        })
+                        .map(str::to_string);
+                } else if cur_utun.is_some() && line.contains(&needle) {
+                    return cur_utun;
+                }
             }
         }
     }
@@ -712,12 +745,12 @@ enum WgDumpResult {
     Unavailable,
 }
 
-fn read_wg_runtime(logical_iface: &str) -> WgDumpResult {
+fn read_wg_runtime(cfg: &HopConfig, logical_iface: &str) -> WgDumpResult {
     let Ok(wg) = find_wg_bin() else {
         return WgDumpResult::Unavailable;
     };
-    let rt_iface =
-        resolve_wg_runtime_interface(logical_iface).unwrap_or_else(|| logical_iface.to_string());
+    let rt_iface = resolve_wg_runtime_interface(cfg, logical_iface)
+        .unwrap_or_else(|| logical_iface.to_string());
     let Ok(out) = Command::new(&wg)
         .args(["show", &rt_iface, "dump"])
         .stdin(Stdio::null())
@@ -818,7 +851,7 @@ pub(crate) fn verify_inner_mesh_active(cfg: &HopConfig, alias: &str) -> Result<(
     let target_ip = dev.parsed_mesh_ip()?.with_context(|| {
         format!("inner device '{alias}' has no valid literal `mesh_ip` for require_inner_mesh")
     })?;
-    let expected_rt = resolve_wg_runtime_interface(iface);
+    let expected_rt = resolve_wg_runtime_interface(cfg, iface);
 
     if let Some(route_dev) = route_interface_for_ip(target_ip) {
         let ok = if cfg!(target_os = "macos") {
@@ -855,7 +888,7 @@ pub(crate) fn verify_inner_mesh_active(cfg: &HopConfig, alias: &str) -> Result<(
             )
         })?;
 
-    let WgDumpResult::Available { peers, .. } = read_wg_runtime(iface) else {
+    let WgDumpResult::Available { peers, .. } = read_wg_runtime(cfg, iface) else {
         bail!(
             "refusing connection to inner device '{alias}': unable to read live `wg show {iface} dump` to verify peer pubkey, AllowedIPs, and 256-bit PresharedKey"
         );
@@ -904,7 +937,7 @@ struct MeshPeerStatus {
 pub fn cmd_mesh_status(cfg: &HopConfig, as_json: bool) -> Result<()> {
     let self_lbl = cfg.self_label();
     let iface = validate_wg_interface_name(&cfg.mesh.interface)?;
-    let (runtime_up, runtime_iface, runtime_peers) = match read_wg_runtime(iface) {
+    let (runtime_up, runtime_iface, runtime_peers) = match read_wg_runtime(cfg, iface) {
         WgDumpResult::Available {
             runtime_iface,
             peers,
