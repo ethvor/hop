@@ -130,6 +130,56 @@ pub struct TopologyRouteV2 {
     pub path_aliases: Vec<String>,
 }
 
+/// Allowlist-built cloud heartbeat projection (`hop.topology.cloud/v2`) for ethvor's private
+/// authenticated dashboard (`ethvor.net`): preserves full multigraph weights, parallel transports,
+/// Dijkstra preferred routes, and ML-DSA-65 status while stripping literal private IPs and NIC names.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudTopologySnapshot {
+    pub schema: String,
+    pub cursor: String,
+    pub revision: u64,
+    pub boot_epoch: u64,
+    pub self_node: String,
+    pub generated_unix_ms: u64,
+    pub expires_unix_ms: u64,
+    pub policy: TopologyPolicy,
+    pub nodes: Vec<TopologyNodeV2>,
+    pub edges: Vec<CloudTopologyEdge>,
+    pub preferred_routes: BTreeMap<String, CloudTopologyRoute>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudTopologyEdge {
+    pub edge_key: String,
+    pub from: String,
+    pub to: String,
+    pub scope: String,
+    pub transport: String,
+    pub underlay: String,
+    pub observation_type: String,
+    pub failure_class: String,
+    pub state: String,
+    pub weight_ms: u64,
+    pub raw_rtt_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rosenpass_rotation_age_ms: Option<u64>,
+    pub measured_age_ms: u64,
+    pub expires_in_ms: u64,
+    pub origin_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudTopologyRoute {
+    pub target: String,
+    pub reachable: bool,
+    pub protection: String,
+    pub total_weight_ms: u64,
+    pub total_rtt_ms: f64,
+    pub hop_count: usize,
+    pub path_aliases: Vec<String>,
+    pub edge_keys: Vec<String>,
+}
+
 /// Allowlist-built redacted snapshot safe for public/cloud dashboards (zero inner IPs/aliases/NICs).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedactedTopologySnapshot {
@@ -623,6 +673,76 @@ pub fn build_topology_snapshot(
         edges,
         preferred_routes,
     }
+}
+
+/// Builds a sanitized `hop.topology.cloud/v2` projection from the live `hop routed` daemon
+/// or fresh topology cache for authenticated `hop.heartbeat/v1` pushes (zero raw IPs or NIC names).
+pub fn load_cloud_topology_projection(cfg: &HopConfig) -> Option<CloudTopologySnapshot> {
+    let full = fetch_local_daemon_snapshot(cfg).or_else(load_fresh_topology_cache)?;
+    let mut id_to_key: BTreeMap<String, String> = BTreeMap::new();
+    let mut bucket_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut edges = Vec::with_capacity(full.edges.len());
+
+    for e in &full.edges {
+        let base = format!("{}->{}:{}:{}", e.from, e.to, e.transport, e.underlay);
+        let idx = bucket_counts.entry(base.clone()).or_insert(0);
+        let key = format!("{base}:{idx}");
+        *idx += 1;
+        id_to_key.insert(e.edge_id.clone(), key.clone());
+        edges.push(CloudTopologyEdge {
+            edge_key: key,
+            from: e.from.clone(),
+            to: e.to.clone(),
+            scope: e.scope.clone(),
+            transport: e.transport.clone(),
+            underlay: e.underlay.clone(),
+            observation_type: e.observation_type.clone(),
+            failure_class: e.failure_class.clone(),
+            state: e.state.clone(),
+            weight_ms: e.weight_ms,
+            raw_rtt_ms: e.raw_rtt_ms,
+            rosenpass_rotation_age_ms: e.rosenpass_rotation_age_ms,
+            measured_age_ms: e.measured_age_ms,
+            expires_in_ms: e.expires_in_ms,
+            origin_seq: e.origin_seq,
+        });
+    }
+
+    let mut preferred_routes = BTreeMap::new();
+    for (target, r) in &full.preferred_routes {
+        let edge_keys = r
+            .edge_ids
+            .iter()
+            .filter_map(|id| id_to_key.get(id).cloned())
+            .collect();
+        preferred_routes.insert(
+            target.clone(),
+            CloudTopologyRoute {
+                target: r.target.clone(),
+                reachable: r.reachable,
+                protection: r.protection.clone(),
+                total_weight_ms: r.total_weight_ms,
+                total_rtt_ms: r.total_rtt_ms,
+                hop_count: r.hop_count,
+                path_aliases: r.path_aliases.clone(),
+                edge_keys,
+            },
+        );
+    }
+
+    Some(CloudTopologySnapshot {
+        schema: "hop.topology.cloud/v2".to_string(),
+        cursor: full.cursor,
+        revision: full.revision,
+        boot_epoch: full.boot_epoch,
+        self_node: full.self_node,
+        generated_unix_ms: full.generated_unix_ms,
+        expires_unix_ms: full.expires_unix_ms,
+        policy: full.policy,
+        nodes: full.nodes,
+        edges,
+        preferred_routes,
+    })
 }
 
 /// Constructs the cloud/public redacted projection strictly from an explicit allowlist.

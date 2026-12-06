@@ -1513,6 +1513,8 @@ fn build_heartbeat_payload(
         })
         .collect();
 
+    let topology = crate::routed::load_cloud_topology_projection(cfg);
+
     serde_json::json!({
         "schema": "hop.heartbeat/v1",
         "device": self_label,
@@ -1528,6 +1530,7 @@ fn build_heartbeat_payload(
         "status": report.status,
         "devices": devices_json,
         "edges": edges,
+        "topology": topology,
         "servers": report.servers,
     })
 }
