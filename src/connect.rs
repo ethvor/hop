@@ -907,6 +907,16 @@ pub fn cmd_cp(cfg: &HopConfig, src: &str, dst: &str, direct_only: bool) -> Resul
                 ssh_parts.push("-i".to_string());
                 ssh_parts.push(key);
             }
+            if route.hop_count() == 1
+                && let Some(iface) = final_step
+                    .egress_binding
+                    .as_deref()
+                    .or(dev.bind_interface.as_deref())
+            {
+                let clean = validate_interface_name(iface)?;
+                ssh_parts.push("-o".to_string());
+                ssh_parts.push(format!("BindInterface={clean}"));
+            }
             let effective_host = parse_cloudflare_host(&final_step.host)
                 .unwrap_or(&final_step.host)
                 .to_string();

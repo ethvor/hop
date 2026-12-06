@@ -524,7 +524,7 @@ enum RoutedAction {
     /// Internal bidirectional LSA sync endpoint invoked over PQ-SSH
     #[command(hide = true)]
     PeerSync {
-        #[arg(long, default_value = "inner")]
+        #[arg(long, default_value = "outer")]
         scope: String,
     },
 }

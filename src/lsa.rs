@@ -109,6 +109,31 @@ pub enum IngestOutcome {
     QuarantinedEquivocation,
 }
 
+/// Returns true if `host` parses as a private/LAN/loopback/link-local/CGNAT address
+/// that must never be disclosed in `scope = "outer"` LSAs.
+pub fn is_non_public_ip_host(host: &str) -> bool {
+    let Ok(ip) = host.trim().parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 pub fn lsa_privkey_path() -> Result<PathBuf> {
     Ok(hop_config_dir()?.join("lsa-mldsa65.key"))
 }
@@ -166,11 +191,34 @@ pub fn pubkey_id_hex(pk_bytes: &[u8]) -> String {
     hex_encode(&digest[..8])
 }
 
+fn lsdb_lock_path() -> Result<PathBuf> {
+    Ok(cache_dir()?.join("lsdb.lock"))
+}
+
+fn acquire_lsdb_lock() -> Result<fs::File> {
+    let path = lsdb_lock_path()?;
+    ensure_parent(&path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts
+        .open(&path)
+        .with_context(|| format!("failed opening LSDB lock {}", path.display()))?;
+    f.lock()
+        .with_context(|| format!("failed locking {}", path.display()))?;
+    Ok(f)
+}
+
 /// Generates (or loads existing) ML-DSA-65 signing keypair for this node.
 /// Stores private key with strict `0600` permissions in `~/.config/hop/lsa-mldsa65.key`.
 pub fn ensure_local_lsa_keypair(force: bool) -> Result<(String, String)> {
     let priv_path = lsa_privkey_path()?;
     let pub_path = lsa_pubkey_path()?;
+    let _lock = acquire_lsdb_lock()?;
 
     if !force && priv_path.is_file() && pub_path.is_file() {
         let pk_b64 = fs::read_to_string(&pub_path)?.trim().to_string();
@@ -187,11 +235,16 @@ pub fn ensure_local_lsa_keypair(force: bool) -> Result<(String, String)> {
         return Ok((pk_b64, pubkey_id_hex(&pk_bytes)));
     }
 
-    ensure_parent(&priv_path)?;
-    #[cfg(unix)]
-    if let Some(parent) = priv_path.parent() {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    // Only set 0700 if we create the directory ourselves; never mutate pre-existing shared dirs
+    if let Some(parent) = priv_path.parent()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
 
     let (pk, sk) = ml_dsa_65::try_keygen()
@@ -202,14 +255,18 @@ pub fn ensure_local_lsa_keypair(force: bool) -> Result<(String, String)> {
     let sk_b64 = Zeroizing::new(B64.encode(*sk_bytes));
 
     write_private_file(&priv_path, sk_b64.as_bytes())?;
-    fs::write(&pub_path, format!("{pk_b64}\n"))?;
+    write_private_file(&pub_path, format!("{pk_b64}\n").as_bytes())?;
     Ok((pk_b64, pubkey_id_hex(&pk_bytes)))
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("missing parent dir")?;
     fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(".lsa-tmp-{}-{}", std::process::id(), now_unix()));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(".hop-tmp-{}-{nanos}", std::process::id()));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -253,6 +310,7 @@ fn load_local_signing_key() -> Result<(ml_dsa_65::PrivateKey, String)> {
 }
 
 fn next_monotonic_seq(scope: LsaScope) -> Result<u64> {
+    let _lock = acquire_lsdb_lock()?;
     let path = lsa_seq_path()?;
     ensure_parent(&path)?;
     let mut map: BTreeMap<String, u64> = fs::read_to_string(&path)
@@ -262,7 +320,7 @@ fn next_monotonic_seq(scope: LsaScope) -> Result<u64> {
     let entry = map.entry(scope.as_str().to_string()).or_insert(0);
     *entry = entry.saturating_add(1);
     let seq = *entry;
-    let _ = fs::write(&path, serde_json::to_string(&map)?);
+    write_private_file(&path, serde_json::to_string(&map)?.as_bytes())?;
     Ok(seq)
 }
 
@@ -306,41 +364,57 @@ pub fn canonical_lsa_signing_bytes(rec: &LsaRecord) -> Result<Vec<u8>> {
 }
 
 /// Signs a complete whole-origin replacement LSA for `(self_node, scope)`.
+/// If the edge set exceeds `MAX_LSA_BYTES`, prioritizes `wg-hop` and lowest-weight edges so
+/// highly connected nodes degrade gracefully instead of dropping their entire advertisement.
 pub fn sign_local_lsa(cfg: &HopConfig, scope: LsaScope, mut edges: Vec<LsaEdge>) -> Result<LsaRecord> {
     let (sk, origin_key_id) = load_local_signing_key()?;
-    edges.sort_by(|a, b| a.edge_id.cmp(&b.edge_id));
+    // Sort by priority (wg-hop first, then lowest weight) before potential budget truncation
+    edges.sort_by(|a, b| {
+        let a_wg = a.transport != "wg-hop";
+        let b_wg = b.transport != "wg-hop";
+        a_wg.cmp(&b_wg)
+            .then_with(|| a.weight_ms.cmp(&b.weight_ms))
+            .then_with(|| a.edge_id.cmp(&b.edge_id))
+    });
     let now = now_unix();
     let ttl = cfg.routing.lsa_ttl_secs.clamp(30, MAX_LSA_TTL_SECS);
     let seq = next_monotonic_seq(scope)?;
 
-    let mut rec = LsaRecord {
-        schema: LSA_SCHEMA.to_string(),
-        signature_alg: LSA_SIG_ALG.to_string(),
-        fleet_id: derive_fleet_id(cfg),
-        scope,
-        origin: cfg.self_label(),
-        origin_key_id,
-        key_epoch: cfg.routing.lsa_key_epoch.max(1),
-        seq,
-        issued_at_unix: now,
-        expires_at_unix: now.saturating_add(ttl),
-        edges,
-        payload_digest: String::new(),
-        signature_b64: String::new(),
-    };
+    loop {
+        let mut sorted_edges = edges.clone();
+        sorted_edges.sort_by(|a, b| a.edge_id.cmp(&b.edge_id));
+        let mut rec = LsaRecord {
+            schema: LSA_SCHEMA.to_string(),
+            signature_alg: LSA_SIG_ALG.to_string(),
+            fleet_id: derive_fleet_id(cfg),
+            scope,
+            origin: cfg.self_label(),
+            origin_key_id: origin_key_id.clone(),
+            key_epoch: cfg.routing.lsa_key_epoch.max(1),
+            seq,
+            issued_at_unix: now,
+            expires_at_unix: now.saturating_add(ttl),
+            edges: sorted_edges,
+            payload_digest: String::new(),
+            signature_b64: String::new(),
+        };
 
-    let canonical = canonical_lsa_signing_bytes(&rec)?;
-    rec.payload_digest = hex_encode(&sha256_bytes(&canonical));
-    let sig = sk
-        .try_sign(&canonical, LSA_SIGN_CTX)
-        .map_err(|e| anyhow::anyhow!("ML-DSA-65 signing failed: {e}"))?;
-    rec.signature_b64 = B64.encode(sig);
+        let canonical = canonical_lsa_signing_bytes(&rec)?;
+        rec.payload_digest = hex_encode(&sha256_bytes(&canonical));
+        let sig = sk
+            .try_sign(&canonical, LSA_SIGN_CTX)
+            .map_err(|e| anyhow::anyhow!("ML-DSA-65 signing failed: {e}"))?;
+        rec.signature_b64 = B64.encode(sig);
 
-    let encoded_len = serde_json::to_vec(&rec)?.len();
-    if encoded_len > MAX_LSA_BYTES {
-        bail!("signed LSA ({encoded_len} bytes) exceeds {MAX_LSA_BYTES} byte budget");
+        let encoded_len = serde_json::to_vec(&rec)?.len();
+        if encoded_len <= MAX_LSA_BYTES {
+            return Ok(rec);
+        }
+        if edges.is_empty() {
+            bail!("signed LSA ({encoded_len} bytes) exceeds {MAX_LSA_BYTES} byte budget");
+        }
+        edges.pop();
     }
-    Ok(rec)
 }
 
 impl Lsdb {
@@ -391,29 +465,51 @@ impl Lsdb {
         Ok(outcome)
     }
 
-    /// Persists active verified LSAs atomically so `hop routed run` and `peer-sync` share state.
+    /// Persists active verified LSAs atomically with 0600 permissions under the LSDB file lock.
     pub fn save_records(&self) {
+        let Ok(_lock) = acquire_lsdb_lock() else {
+            return;
+        };
         let Ok(path) = lsdb_records_path() else {
             return;
         };
-        if ensure_parent(&path).is_err() {
-            return;
-        }
         let recs: Vec<&LsaRecord> = self.records_for_scope(true);
         if let Ok(raw) = serde_json::to_vec(&recs) {
-            let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-            if fs::write(&tmp, raw).is_ok() {
-                let _ = fs::rename(&tmp, &path);
-            }
+            let _ = write_private_file(&path, &raw);
         }
     }
 
-    fn save_hwm(&self) {
-        if ensure_parent(&self.hwm_path).is_ok()
-            && let Ok(raw) = serde_json::to_string_pretty(&self.hwm_state)
+    /// Merges disk high-water marks & quarantines atomically under the LSDB file lock so concurrent
+    /// `hop routed` and `peer-sync` writers never lose replay protection or quarantine flags.
+    pub fn merge_and_save_hwm(&mut self) {
+        let Ok(_lock) = acquire_lsdb_lock() else {
+            return;
+        };
+        if let Ok(raw) = fs::read_to_string(&self.hwm_path)
+            && let Ok(disk) = serde_json::from_str::<HighWaterState>(&raw)
         {
-            let _ = fs::write(&self.hwm_path, raw);
+            for (k, (de, ds, dd)) in disk.hwm {
+                match self.hwm_state.hwm.get(&k) {
+                    Some((me, ms, _)) if (*me, *ms) >= (de, ds) => {}
+                    _ => {
+                        self.hwm_state.hwm.insert(k, (de, ds, dd));
+                    }
+                }
+            }
+            for (origin, q_epoch) in disk.quarantined {
+                let entry = self.hwm_state.quarantined.entry(origin).or_insert(0);
+                if q_epoch > *entry {
+                    *entry = q_epoch;
+                }
+            }
         }
+        if let Ok(raw) = serde_json::to_string_pretty(&self.hwm_state) {
+            let _ = write_private_file(&self.hwm_path, raw.as_bytes());
+        }
+    }
+
+    fn save_hwm(&mut self) {
+        self.merge_and_save_hwm();
     }
 
     pub fn is_quarantined(&self, cfg: &HopConfig, origin: &str) -> bool {
@@ -480,35 +576,43 @@ impl Lsdb {
             bail!("LSA from '{}' exceeds max TTL {MAX_LSA_TTL_SECS}s", rec.origin);
         }
 
-        // 3. Enrolled origin & pinned ML-DSA-65 public key (zero TOFU)
+        // 3. Enrolled origin & pinned ML-DSA-65 public key (zero TOFU; self_node allowed even if omitted from [devices])
         let self_lbl = cfg.self_label();
-        let dev = cfg
-            .devices
-            .get(&rec.origin)
-            .with_context(|| format!("LSA origin '{}' is not enrolled in devices.toml", rec.origin))?;
-        if rec.scope == LsaScope::Inner && !dev.is_inner(rec.origin == self_lbl) {
+        let is_self = rec.origin == self_lbl;
+        let dev_opt = cfg.devices.get(&rec.origin);
+        if dev_opt.is_none() && !is_self {
+            bail!("LSA origin '{}' is not enrolled in devices.toml", rec.origin);
+        }
+        let origin_is_inner = match dev_opt {
+            Some(d) => d.is_inner(is_self),
+            None => is_self,
+        };
+        if rec.scope == LsaScope::Inner && !origin_is_inner {
             bail!("outer device '{}' cannot publish inner-scope LSA", rec.origin);
         }
-        let min_epoch = dev.lsa_key_epoch.unwrap_or(1);
-        if rec.key_epoch < min_epoch {
+        let expected_epoch = dev_opt
+            .and_then(|d| d.lsa_key_epoch)
+            .unwrap_or_else(|| if is_self { cfg.routing.lsa_key_epoch.max(1) } else { 1 });
+        // Exact epoch pinning prevents a compromised key from DoS-ing future rotation via u64::MAX
+        if rec.key_epoch != expected_epoch {
             bail!(
-                "LSA from '{}' key_epoch {} below required minimum {}",
+                "LSA from '{}' key_epoch {} does not match pinned epoch {}",
                 rec.origin,
                 rec.key_epoch,
-                min_epoch
+                expected_epoch
             );
         }
         if self.is_quarantined(cfg, &rec.origin) {
             bail!("origin '{}' is quarantined for equivocation", rec.origin);
         }
 
-        let pk_b64 = if rec.origin == self_lbl {
+        let pk_b64 = if is_self {
             fs::read_to_string(lsa_pubkey_path()?)
                 .ok()
                 .map(|s| s.trim().to_string())
-                .or_else(|| dev.lsa_pubkey.clone())
+                .or_else(|| dev_opt.and_then(|d| d.lsa_pubkey.clone()))
         } else {
-            dev.lsa_pubkey.clone()
+            dev_opt.and_then(|d| d.lsa_pubkey.clone())
         }
         .with_context(|| format!("no pinned lsa_pubkey configured for '{}'", rec.origin))?;
 
@@ -542,19 +646,43 @@ impl Lsdb {
             bail!("ML-DSA-65 signature verification failed for '{}'", rec.origin);
         }
 
-        // 5. Enrolled-edge allowlist (advisory health only for enrolled targets)
+        // 5. Enrolled-edge & host allowlist + strict outer-scope sanitization
         for edge in &rec.edges {
-            if !cfg.devices.contains_key(&edge.to) {
+            let Some(target_dev) = cfg.devices.get(&edge.to) else {
                 bail!(
                     "LSA from '{}' references unenrolled target '{}'",
+                    rec.origin,
+                    edge.to
+                );
+            };
+            let target_is_self = edge.to == self_lbl;
+            let allowed_hosts = target_dev.effective_hosts(cfg, target_is_self);
+            if !allowed_hosts.iter().any(|h| h == &edge.host) {
+                bail!(
+                    "LSA from '{}' references unenrolled host '{}' for target '{}'",
+                    rec.origin,
+                    edge.host,
+                    edge.to
+                );
+            }
+            if rec.scope == LsaScope::Outer
+                && (target_dev.is_inner(target_is_self)
+                    || edge.transport == "wg-hop"
+                    || is_non_public_ip_host(&edge.host))
+            {
+                bail!(
+                    "outer-scope LSA from '{}' attempts to advertise inner/private edge to '{}'",
                     rec.origin,
                     edge.to
                 );
             }
         }
 
-        // 6. Strict monotonic ordering + equivocation detection on (origin, scope, key_epoch, seq)
-        let hwm_key = format!("{}:{}", rec.origin, rec.scope.as_str());
+        // 6. Strict monotonic ordering + equivocation detection on (origin, scope, key_id, key_epoch, seq).
+        // Keying HWM by origin_key_id ensures key rotation cleanly starts a fresh sequence space.
+        let hwm_key = format!("{}:{}:{}", rec.origin, rec.scope.as_str(), rec.origin_key_id);
+        let mut rec = rec;
+        rec.edges.sort_by(|a, b| a.edge_id.cmp(&b.edge_id));
         if let Some((prev_epoch, prev_seq, prev_digest)) = self.hwm_state.hwm.get(&hwm_key) {
             match (rec.key_epoch, rec.seq).cmp(&(*prev_epoch, *prev_seq)) {
                 std::cmp::Ordering::Less => return Ok(IngestOutcome::StaleIgnored),

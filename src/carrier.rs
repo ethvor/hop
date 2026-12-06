@@ -16,12 +16,13 @@ use crate::config::{
     validate_wg_interface_name,
 };
 use crate::connect::find_cloudflared_bin;
-use crate::graph::{Route, RouteStep, connect_tcp_bound};
+use crate::graph::{Route, RouteStep, connect_tcp_bound, connect_udp_bound};
 
 pub const FLOW_WG: u8 = 0;
 pub const FLOW_ROSENPASS: u8 = 1;
 pub const FLOW_KEEPALIVE: u8 = 2;
-pub const MAX_CARRIER_DGRAM_LEN: usize = 1420;
+/// Accommodates full 1420B inner MTU after WireGuard UDP encapsulation (~1480-1500B).
+pub const MAX_CARRIER_DGRAM_LEN: usize = 1500;
 const CARRIER_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Reads a single 3-byte framed datagram `[flow_id: u8][len: u16 BE][payload <= 1420B]`.
@@ -103,12 +104,7 @@ pub fn cmd_carrier_serve(cfg: &HopConfig, handle: &str) -> Result<()> {
         .next()
         .with_context(|| format!("no socket address for wg_target '{}'", entry.wg_target))?;
 
-    let wg_sock = UdpSocket::bind(if wg_addr.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    })?;
-    wg_sock.connect(wg_addr)?;
+    let wg_sock = connect_udp_bound(wg_addr, entry.bind_interface.as_deref())?;
     wg_sock.set_read_timeout(Some(Duration::from_millis(500)))?;
 
     let rp_sock = if let Some(rp_raw) = entry.rosenpass_target.as_deref() {
@@ -117,12 +113,7 @@ pub fn cmd_carrier_serve(cfg: &HopConfig, handle: &str) -> Result<()> {
             .with_context(|| format!("failed resolving rosenpass_target '{rp_raw}'"))?
             .next()
             .with_context(|| format!("no socket address for rosenpass_target '{rp_raw}'"))?;
-        let s = UdpSocket::bind(if rp_addr.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        })?;
-        s.connect(rp_addr)?;
+        let s = connect_udp_bound(rp_addr, entry.bind_interface.as_deref())?;
         s.set_read_timeout(Some(Duration::from_millis(500)))?;
         Some(s)
     } else {
@@ -168,7 +159,8 @@ pub fn cmd_carrier_serve(cfg: &HopConfig, handle: &str) -> Result<()> {
                         .is_ok_and(|ts| ts.elapsed() > CARRIER_IDLE_TIMEOUT)
                     {
                         run_wg.store(false, Ordering::Relaxed);
-                        break;
+                        // Main thread may be blocked on stdin.read(); exit cleanly on idle timeout
+                        std::process::exit(0);
                     }
                 }
                 Err(_) => {
@@ -298,9 +290,10 @@ fn carriers_dir() -> Result<PathBuf> {
 }
 
 fn acquire_carrier_lock(peer: &str) -> Result<(File, PathBuf)> {
+    let clean_peer = validate_handle_name(peer)?;
     let dir = carriers_dir()?;
-    let lock_path = dir.join(format!("{peer}.lock"));
-    let state_path = dir.join(format!("{peer}.json"));
+    let lock_path = dir.join(format!("{clean_peer}.lock"));
+    let state_path = dir.join(format!("{clean_peer}.json"));
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -334,6 +327,31 @@ fn resolve_wg_bin_optional() -> Option<&'static str> {
             .status()
             .is_ok_and(|s| s.success())
     })
+}
+
+fn query_live_wg_peer_endpoint(cfg: &HopConfig, iface: &str, pubkey: &str) -> Option<String> {
+    let wg = resolve_wg_bin_optional()?;
+    let runtime_iface = crate::mesh::resolve_wg_runtime_interface(cfg, iface)
+        .unwrap_or_else(|| iface.to_string());
+    let out = Command::new(wg)
+        .args(["show", &runtime_iface, "endpoints"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(pk), Some(ep)) = (parts.next(), parts.next())
+            && pk == pubkey
+            && ep != "(none)"
+        {
+            return Some(ep.to_string());
+        }
+    }
+    None
 }
 
 fn apply_wg_peer_endpoint(cfg: &HopConfig, iface: &str, pubkey: &str, endpoint: &str) -> Result<()> {
@@ -427,12 +445,16 @@ pub fn cmd_carrier_dial(
 
     let mut restore_wg = None;
     let mut wg_applied = false;
+    let mut prior_endpoint = peer_dev.mesh_endpoint.clone();
     if apply_wg {
         if let Some(pk) = peer_dev.mesh_pubkey.as_deref() {
             let iface = validate_wg_interface_name(&cfg.mesh.interface)?.to_string();
+            if let Some(live_ep) = query_live_wg_peer_endpoint(cfg, &iface, pk) {
+                prior_endpoint = Some(live_ep);
+            }
             apply_wg_peer_endpoint(cfg, &iface, pk, &wg_local_addr.to_string())?;
             wg_applied = true;
-            if let Some(orig) = peer_dev.mesh_endpoint.clone() {
+            if let Some(orig) = prior_endpoint.clone() {
                 restore_wg = Some((cfg.clone(), iface, pk.to_string(), orig));
             }
         } else {
@@ -449,7 +471,7 @@ pub fn cmd_carrier_dial(
         pid: std::process::id(),
         started_unix: now_unix(),
         wg_applied,
-        original_wg_endpoint: peer_dev.mesh_endpoint.clone(),
+        original_wg_endpoint: prior_endpoint,
     };
     let _ = fs::write(&state_path, serde_json::to_string_pretty(&state)?);
 
@@ -619,6 +641,9 @@ pub fn cmd_stream(
 ) -> Result<()> {
     let dev = lookup(cfg, target_alias)?;
     let is_self = target_alias == cfg.self_label();
+    if dev.is_inner(is_self) && cfg.security.require_inner_mesh {
+        crate::mesh::verify_inner_mesh_active(cfg, target_alias)?;
+    }
     let allowed_hosts = dev.effective_hosts(cfg, is_self);
     let chosen_host = match host_opt {
         Some(h) => {
@@ -633,7 +658,17 @@ pub fn cmd_stream(
             .with_context(|| format!("device '{target_alias}' has no enrolled hosts"))?,
     };
     let bind_iface = match iface_opt {
-        Some(i) => Some(validate_interface_name(i)?.to_string()),
+        Some(i) => {
+            let clean = validate_interface_name(i)?;
+            // Only permit interfaces explicitly enrolled on the device or routing config
+            let iface_allowed = dev.bind_interface.as_deref() == Some(clean)
+                || dev.interfaces.iter().any(|x| x == clean)
+                || cfg.routing.egress_interfaces.iter().any(|x| x == clean);
+            if !iface_allowed {
+                bail!("interface '{clean}' is not enrolled for device '{target_alias}'");
+            }
+            Some(clean.to_string())
+        }
         None => dev.bind_interface.clone(),
     };
 
@@ -683,7 +718,8 @@ fn bridge_tcp_stdio(stream: TcpStream) -> Result<()> {
     let mut reader = stream.try_clone()?;
     let mut writer = stream;
 
-    let t_in = thread::spawn(move || {
+    // Detach stdin pump so remote socket EOF exits cleanly without hanging on open stdin
+    let _t_in = thread::spawn(move || {
         let mut stdin = io::stdin().lock();
         copy_unbuffered(&mut stdin, &mut writer);
         let _ = writer.shutdown(std::net::Shutdown::Write);
@@ -691,7 +727,6 @@ fn bridge_tcp_stdio(stream: TcpStream) -> Result<()> {
 
     let mut stdout = io::stdout().lock();
     copy_unbuffered(&mut reader, &mut stdout);
-    let _ = t_in.join();
     Ok(())
 }
 
@@ -705,7 +740,8 @@ pub fn cmd_unix_cat(sock_path: &Path) -> Result<()> {
     let mut reader = stream.try_clone()?;
     let mut writer = stream;
 
-    let t_in = thread::spawn(move || {
+    // Detach stdin pump so remote EOF closes the bridge immediately
+    let _t_in = thread::spawn(move || {
         let mut stdin = io::stdin().lock();
         copy_unbuffered(&mut stdin, &mut writer);
         let _ = writer.shutdown(std::net::Shutdown::Write);
@@ -713,7 +749,6 @@ pub fn cmd_unix_cat(sock_path: &Path) -> Result<()> {
 
     let mut stdout = io::stdout().lock();
     copy_unbuffered(&mut reader, &mut stdout);
-    let _ = t_in.join();
     Ok(())
 }
 
@@ -804,6 +839,7 @@ pub fn cmd_proxy_chain(cfg: &HopConfig, raw_hops: &[String], batch: bool) -> Res
     // Re-validate every step against local config security policy
     let self_lbl = cfg.self_label();
     let final_alias = &steps[steps.len() - 1].alias;
+    let strict_inner = cfg.security.require_inner_mesh && cfg.is_device_inner(final_alias);
     let allowed_relays = cfg.relay_aliases_for(final_alias);
     let hop_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hop"));
     let hop_bin_str = hop_bin.display().to_string();
@@ -823,7 +859,7 @@ pub fn cmd_proxy_chain(cfg: &HopConfig, raw_hops: &[String], batch: bool) -> Res
         dir: chain_dir.clone(),
         children: Vec::new(),
     };
-    let mut pump_threads = Vec::new();
+    let mut pump_threads: Vec<thread::JoinHandle<()>> = Vec::new();
     let mut prev_sock: Option<PathBuf> = None;
 
     let relay_count = steps.len() - 1;
@@ -834,8 +870,16 @@ pub fn cmd_proxy_chain(cfg: &HopConfig, raw_hops: &[String], batch: bool) -> Res
         let next_dev = lookup(cfg, &next_step.alias)?;
         let is_inner = dev.is_inner(step.alias == self_lbl);
 
-        // Enforce host allowlist and relay eligibility on every hop
-        if !dev.relay.unwrap_or(false) && !allowed_relays.iter().any(|r| r == &step.alias) {
+        // Enforce strict relay eligibility and host allowlist on every hop
+        if strict_inner {
+            if !allowed_relays.iter().any(|r| r == &step.alias) {
+                bail!(
+                    "refusing non-inner or disallowed relay '{}' for strict inner target '{}'",
+                    step.alias,
+                    final_alias
+                );
+            }
+        } else if !dev.relay.unwrap_or(false) && !allowed_relays.iter().any(|r| r == &step.alias) {
             bail!(
                 "refusing non-relay intermediate hop '{}' in proxy-chain",
                 step.alias
@@ -933,6 +977,16 @@ pub fn cmd_proxy_chain(cfg: &HopConfig, raw_hops: &[String], batch: bool) -> Res
                 "cloudflared access ssh --hostname '{}'",
                 next_cf.replace('\'', "'\\''")
             ));
+        } else if let Some(ref next_iface) = next_step.egress_binding {
+            // Honor explicit relay-side egress interface via enrolled `hop stream`
+            let clean_iface = validate_interface_name(next_iface)?;
+            cmd.arg(dev.target_spec(&effective_host));
+            cmd.arg(format!(
+                "hop stream --target '{}' --host '{}' --iface '{}'",
+                next_step.alias.replace('\'', "'\\''"),
+                next_step.host.replace('\'', "'\\''"),
+                clean_iface
+            ));
         } else {
             let next_port = next_dev.ssh_port();
             cmd.args(["-W", &format!("{}:{next_port}", next_step.host)]);
@@ -949,9 +1003,15 @@ pub fn cmd_proxy_chain(cfg: &HopConfig, raw_hops: &[String], batch: bool) -> Res
                 .spawn()
                 .with_context(|| format!("failed spawning final relay hop '{}'", step.alias))?;
             let status = child.wait()?;
+            // Always clean up chain dir and earlier relay children BEFORE exiting
+            drop(guard);
+            for t in pump_threads {
+                let _ = t.join();
+            }
             if !status.success() {
                 std::process::exit(status.code().unwrap_or(1));
             }
+            return Ok(());
         } else {
             // Intermediate relay: bridge child stdio onto a single-use 0600 Unix socket
             cmd.stdin(Stdio::piped())

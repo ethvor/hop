@@ -203,7 +203,9 @@ pub fn interface_carrier_up(iface: &str) -> bool {
             return false;
         }
         if let Some(status_line) = text.lines().find(|l| l.trim_start().starts_with("status:")) {
-            return status_line.contains("active");
+            return status_line
+                .split_once(':')
+                .is_some_and(|(_, v)| v.trim() == "active");
         }
         // Loopback / utun interfaces omit `status:` and are up when flags contain UP + RUNNING
         text.lines()
@@ -288,6 +290,69 @@ fn linux_iface_ips(iface: &str) -> Vec<IpAddr> {
     ips
 }
 
+/// Connects a UDP socket to `target`, optionally bound to an exact OS egress interface.
+pub fn connect_udp_bound(target: SocketAddr, bind_iface: Option<&str>) -> Result<std::net::UdpSocket> {
+    let clean_iface = match bind_iface {
+        Some(raw) if !raw.trim().is_empty() => Some(validate_interface_name(raw)?),
+        _ => None,
+    };
+    let domain = if target.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    if let Some(iface) = clean_iface {
+        #[cfg(target_os = "linux")]
+        {
+            if sock.bind_device(Some(iface.as_bytes())).is_err() {
+                let local_ips = linux_iface_ips(iface);
+                let ip = local_ips
+                    .into_iter()
+                    .find(|ip| ip.is_ipv6() == target.is_ipv6())
+                    .with_context(|| {
+                        format!("interface '{iface}' has no matching local IP for UDP target {target}")
+                    })?;
+                sock.bind(&SockAddr::from(SocketAddr::new(ip, 0)))?;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let (if_idx, local_ips) = macos_iface_index_and_ips(iface);
+            let mut bound = false;
+            if let Some(nz) = if_idx.and_then(NonZeroU32::new) {
+                let res = if target.is_ipv6() {
+                    sock.bind_device_by_index_v6(Some(nz))
+                } else {
+                    sock.bind_device_by_index_v4(Some(nz))
+                };
+                if res.is_ok() {
+                    bound = true;
+                }
+            }
+            if let Some(ip) = local_ips
+                .into_iter()
+                .find(|ip| ip.is_ipv6() == target.is_ipv6())
+                && sock.bind(&SockAddr::from(SocketAddr::new(ip, 0))).is_ok()
+            {
+                bound = true;
+            }
+            if !bound {
+                bail!("failed binding UDP socket to macOS interface '{iface}'");
+            }
+        }
+    } else {
+        let any: SocketAddr = if target.is_ipv6() {
+            "[::]:0".parse()?
+        } else {
+            "0.0.0.0:0".parse()?
+        };
+        sock.bind(&SockAddr::from(any))?;
+    }
+    sock.connect(&SockAddr::from(target))?;
+    Ok(sock.into())
+}
+
 /// Connects a TCP stream to `(host, port)`, optionally bound to an exact OS egress interface
 /// using `SO_BINDTODEVICE` / source-IP bind (Linux) or `IP_BOUND_IF` / source-IP bind (macOS).
 pub fn connect_tcp_bound(
@@ -300,12 +365,18 @@ pub fn connect_tcp_bound(
         Some(raw) if !raw.trim().is_empty() => Some(validate_interface_name(raw)?),
         _ => None,
     };
+    let literal_loopback = host.trim().eq_ignore_ascii_case("localhost")
+        || host
+            .trim()
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
     let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .with_context(|| format!("failed resolving {host}:{port}"))?
+        .filter(|a| literal_loopback || !a.ip().is_loopback())
         .collect();
     if addrs.is_empty() {
-        bail!("no socket addresses resolved for {host}:{port}");
+        bail!("no permitted socket addresses resolved for {host}:{port}");
     }
 
     let mut last_err: Option<anyhow::Error> = None;
@@ -336,7 +407,10 @@ pub fn connect_tcp_bound(
                     .into_iter()
                     .find(|ip| ip.is_ipv6() == addr.is_ipv6())
                 {
-                    let _ = sock.bind(&SockAddr::from(SocketAddr::new(ip, 0)));
+                    if let Err(e) = sock.bind(&SockAddr::from(SocketAddr::new(ip, 0))) {
+                        last_err = Some(e.into());
+                        continue;
+                    }
                 } else {
                     last_err = Some(anyhow::anyhow!(
                         "interface '{iface}' has no matching local IP for {addr}"
@@ -753,7 +827,7 @@ pub fn dijkstra_route_filtered<F>(
     src: &str,
     dst: &str,
     max_hops: usize,
-    excluded: &BTreeSet<(String, String, String)>,
+    excluded: &BTreeSet<(String, String, String, Option<String>)>,
     allow_edge: F,
 ) -> Option<Route>
 where
@@ -765,7 +839,12 @@ where
         if !allow_edge(e) {
             continue;
         }
-        if excluded.contains(&(e.from.clone(), e.to.clone(), e.host.clone())) {
+        if excluded.contains(&(
+            e.from.clone(),
+            e.to.clone(),
+            e.host.clone(),
+            e.egress_binding.clone(),
+        )) {
             continue;
         }
         adj.entry(e.from.as_str()).or_default().push(e);
@@ -901,50 +980,77 @@ where
     F: Fn(&Edge) -> bool,
 {
     let mut results: Vec<Route> = Vec::new();
-    let mut seen_paths: BTreeSet<Vec<(String, String)>> = BTreeSet::new();
-    let empty_excl = BTreeSet::new();
+    let mut seen_paths: BTreeSet<Vec<(String, String, Option<String>)>> = BTreeSet::new();
+    let mut cumulative_excl: BTreeSet<(String, String, String, Option<String>)> = BTreeSet::new();
 
-    let Some(best) = dijkstra_route_filtered(graph, src, dst, max_hops, &empty_excl, &allow_edge)
+    let Some(best) =
+        dijkstra_route_filtered(graph, src, dst, max_hops, &cumulative_excl, &allow_edge)
     else {
         return results;
     };
-    let sig: Vec<(String, String)> = best
-        .steps
-        .iter()
-        .map(|s| (s.alias.clone(), s.host.clone()))
-        .collect();
-    seen_paths.insert(sig);
-    results.push(best.clone());
+    let sig_of = |r: &Route| -> Vec<(String, String, Option<String>)> {
+        r.steps
+            .iter()
+            .map(|s| (s.alias.clone(), s.host.clone(), s.egress_binding.clone()))
+            .collect()
+    };
+    seen_paths.insert(sig_of(&best));
+    results.push(best);
 
     if max_routes <= 1 {
         return results;
     }
 
-    // Generate distinct alternates by excluding each directed edge of the best route one at a time
-    let mut prev_node = src.to_string();
+    // Iteratively discover distinct alternates by excluding edges from already-selected routes
     let mut candidates = Vec::new();
-    for step in &best.steps {
-        let mut excl = BTreeSet::new();
-        excl.insert((prev_node.clone(), step.alias.clone(), step.host.clone()));
-        if let Some(alt) = dijkstra_route_filtered(graph, src, dst, max_hops, &excl, &allow_edge) {
-            let alt_sig: Vec<(String, String)> = alt
-                .steps
-                .iter()
-                .map(|s| (s.alias.clone(), s.host.clone()))
-                .collect();
-            if seen_paths.insert(alt_sig) {
+    while results.len() + candidates.len() < max_routes * 2 && results.len() < max_routes {
+        let Some(anchor) = results.last().cloned() else {
+            break;
+        };
+        let mut prev_node = src.to_string();
+        let mut found_round = false;
+        for step in &anchor.steps {
+            let edge_key = (
+                prev_node.clone(),
+                step.alias.clone(),
+                step.host.clone(),
+                step.egress_binding.clone(),
+            );
+            let mut single_excl = cumulative_excl.clone();
+            single_excl.insert(edge_key.clone());
+            if let Some(alt) =
+                dijkstra_route_filtered(graph, src, dst, max_hops, &single_excl, &allow_edge)
+                && seen_paths.insert(sig_of(&alt))
+            {
                 candidates.push(alt);
+                found_round = true;
             }
+            prev_node = step.alias.clone();
         }
-        prev_node = step.alias.clone();
+        if let Some(first) = anchor.steps.first() {
+            cumulative_excl.insert((
+                src.to_string(),
+                first.alias.clone(),
+                first.host.clone(),
+                first.egress_binding.clone(),
+            ));
+        }
+        if !found_round && candidates.is_empty() {
+            break;
+        }
+        candidates.sort_by(|a, b| {
+            a.total_rtt_ms
+                .total_cmp(&b.total_rtt_ms)
+                .then_with(|| a.hop_count().cmp(&b.hop_count()))
+        });
+        if let Some(next_best) = candidates.first().cloned() {
+            candidates.remove(0);
+            results.push(next_best);
+        } else {
+            break;
+        }
     }
 
-    candidates.sort_by(|a, b| {
-        a.total_rtt_ms
-            .total_cmp(&b.total_rtt_ms)
-            .then_with(|| a.hop_count().cmp(&b.hop_count()))
-    });
-    results.extend(candidates.into_iter().take(max_routes.saturating_sub(1)));
     results
 }
 
@@ -961,7 +1067,7 @@ pub fn ranked_acyclic_routes(
 pub fn save_graph_cache(graph: &EdgeGraph) -> Result<()> {
     let path = edges_cache_path()?;
     ensure_parent(&path)?;
-    fs::write(&path, serde_json::to_string_pretty(graph)?)?;
+    crate::lsa::write_private_file(&path, &serde_json::to_vec_pretty(graph)?)?;
     Ok(())
 }
 

@@ -1329,9 +1329,10 @@ fn local_ssh_supports_mldsa44() -> bool {
         .ok()
         .filter(|o| o.status.success())
         .is_some_and(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .any(|l| l.trim() == "ssh-mldsa44-ed25519@openssh.com")
+            String::from_utf8_lossy(&o.stdout).lines().any(|l| {
+                let t = l.trim();
+                t == "ssh-mldsa44-ed25519" || t == "ssh-mldsa44-ed25519@openssh.com"
+            })
         })
 }
 

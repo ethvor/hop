@@ -67,10 +67,6 @@ pub(crate) fn local_ssh_mldsa44_algorithms() -> &'static [String] {
     })
 }
 
-pub(crate) fn local_ssh_supports_mldsa44() -> bool {
-    !local_ssh_mldsa44_algorithms().is_empty()
-}
-
 /// Validates a wg-quick interface name (1..=15 chars, `[A-Za-z0-9_=+.-]`, no path traversal).
 pub fn validate_wg_interface_name(raw: &str) -> Result<&str> {
     let s = raw.trim();

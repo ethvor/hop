@@ -1482,12 +1482,16 @@ fn build_heartbeat_payload(
         .map(|g| {
             g.edges
                 .iter()
+                .filter(|e| {
+                    let t = classify_host_transport_with_cfg(cfg, &e.host);
+                    t != "inner-wg" && e.transport != "wg-hop"
+                })
                 .map(|e| {
                     serde_json::json!({
                         "from": e.from,
                         "to": e.to,
                         "host": e.host,
-                        "transport": classify_host_transport(&e.host),
+                        "transport": classify_host_transport_with_cfg(cfg, &e.host),
                         "rtt_ms": e.rtt_ms,
                     })
                 })
@@ -1554,6 +1558,23 @@ fn write_ephemeral_bearer_config(token: &str) -> Result<EphemeralCurlConfig> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     }
+    // Sweep any stale auth temp files left by an earlier hard-killed process
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("curl-auth-") && n.ends_with(".cfg"))
+                && p.metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > Duration::from_secs(60))
+            {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1572,12 +1593,14 @@ fn write_ephemeral_bearer_config(token: &str) -> Result<EphemeralCurlConfig> {
     let mut f = opts
         .open(&path)
         .with_context(|| format!("failed creating curl auth config {}", path.display()))?;
+    // Create RAII cleanup guard immediately after file creation so write errors also unlink it
+    let guard = EphemeralCurlConfig { path };
     let write_res = f.write_all(content.as_bytes());
     zeroize::Zeroize::zeroize(&mut content);
     zeroize::Zeroize::zeroize(&mut escaped);
     write_res?;
     drop(f);
-    Ok(EphemeralCurlConfig { path })
+    Ok(guard)
 }
 
 fn post_raw_json_bearer(url: &str, token: &str, body: &[u8]) -> Result<u16> {

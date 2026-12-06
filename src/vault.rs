@@ -15,7 +15,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::config::{
     Device, DeviceTier, HopConfig, VaultRole, expand_tilde_path, ip_in_cidr,
-    local_ssh_supports_mldsa44, parse_cidr, vault_dir,
+    local_ssh_mldsa44_algorithms, parse_cidr, vault_dir,
 };
 use crate::connect::select_route;
 use crate::mesh::verify_inner_mesh_active;
@@ -1801,12 +1801,14 @@ fn call_peer_vault_rpc(
         "-o",
         &format!("KexAlgorithms={STRICT_VAULT_PQ_KEX}"),
     ]);
-    if local_ssh_supports_mldsa44() {
+    let mldsa = local_ssh_mldsa44_algorithms();
+    if !mldsa.is_empty() {
+        let joined = mldsa.join(",");
         cmd.args([
             "-o",
-            "PubkeyAcceptedAlgorithms=+ssh-mldsa44-ed25519@openssh.com",
+            &format!("PubkeyAcceptedAlgorithms=+{joined}"),
             "-o",
-            "HostKeyAlgorithms=+ssh-mldsa44-ed25519@openssh.com",
+            &format!("HostKeyAlgorithms=+{joined}"),
         ]);
     }
     // Honor optional forced-command vault SSH key first, then device identity_file.

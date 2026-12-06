@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -14,7 +14,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    HopConfig, cache_dir, classify_host_transport_with_cfg, ensure_parent,
+    HopConfig, cache_dir, classify_host_transport_with_cfg, ensure_parent, ip_in_cidr, parse_cidr,
 };
 use crate::connect::build_ssh_command;
 use crate::graph::{
@@ -22,8 +22,9 @@ use crate::graph::{
     probe_device_hosts_detailed, ranked_acyclic_routes_filtered, save_graph_cache,
 };
 use crate::lsa::{
-    IngestOutcome, LsaEdge, LsaRecord, LsaScope, LsaSummaryEntry, Lsdb, derive_fleet_id,
-    ensure_local_lsa_keypair, sign_local_lsa,
+    IngestOutcome, LsaEdge, LsaRecord, LsaScope, LsaSummaryEntry, Lsdb, MAX_LSA_BYTES,
+    derive_fleet_id, ensure_local_lsa_keypair, is_non_public_ip_host, sign_local_lsa,
+    write_private_file,
 };
 use crate::vault_crypto::hex_encode;
 
@@ -31,6 +32,10 @@ pub const TOPOLOGY_SCHEMA_V2: &str = "hop.topology/v2";
 pub const WG_STATUS_FILE: &str = "/var/run/hop/wg-hop-status.json";
 const WG_STATUS_MAX_AGE_SECS: u64 = 120;
 const EVENT_RING_CAP: usize = 256;
+const MAX_HTTP_CONNS: usize = 32;
+const MAX_SYNC_LINE_BYTES: usize = MAX_LSA_BYTES + 1024;
+const MAX_SYNC_MESSAGES: usize = 1024;
+const PEER_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(target_os = "macos")]
 const ROUTED_LAUNCHD_LABEL: &str = "com.hop.routed";
 #[cfg(target_os = "linux")]
@@ -187,6 +192,25 @@ struct RoutedHub {
     state: RwLock<SharedState>,
     notify: (Mutex<u64>, Condvar),
     http_token: String,
+    http_bind: String,
+    http_port: u16,
+    active_conns: AtomicUsize,
+}
+
+/// Reads a single newline-delimited frame bounded to `max_bytes` so an adversarial peer
+/// cannot exhaust memory before the 16 KiB LSA size check.
+fn read_bounded_line<R: BufRead>(r: &mut R, max_bytes: usize) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = r
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        bail!("NDJSON line exceeds {max_bytes} byte bound");
+    }
+    Ok(Some(String::from_utf8(buf)?))
 }
 
 pub fn topology_cache_path() -> Result<PathBuf> {
@@ -333,11 +357,8 @@ fn measure_local_edges(
 
             inner_edges.push(edge.clone());
 
-            // Strict two-scope split-horizon: outer LSAs NEVER include inner nodes, wg-hop, or RFC1918 LAN IPs
-            let is_private_lan = hit.host.starts_with("192.168.")
-                || hit.host.starts_with("10.")
-                || hit.host.starts_with("172.16.");
-            if !target_is_inner && transport != "wg-hop" && !is_private_lan {
+            // Strict two-scope split-horizon: outer LSAs NEVER include inner nodes, wg-hop, or private/LAN/CGNAT IPs
+            if !target_is_inner && transport != "wg-hop" && !is_non_public_ip_host(&hit.host) {
                 outer_edges.push(edge);
             }
         }
@@ -512,14 +533,24 @@ pub fn build_topology_snapshot(
             let mut prev = self_lbl.clone();
             let mut route_edge_ids = Vec::with_capacity(best.steps.len());
             let mut total_weight: u64 = 0;
+            let mut all_wg_hop = !best.steps.is_empty();
             for (idx, s) in best.steps.iter().enumerate() {
-                if let Some(te) = edges
-                    .iter()
-                    .find(|te| te.from == prev && te.to == s.alias && te.edge_id.ends_with(&s.host))
-                {
+                // Match exact (from, to, host, egress_binding) so parallel NICs never misreport
+                if let Some(te) = edges.iter().find(|te| {
+                    te.from == prev
+                        && te.to == s.alias
+                        && te.egress_binding == s.egress_binding
+                        && te.edge_id.ends_with(&format!(":{}", s.host))
+                }) {
+                    if te.transport != "wg-hop" {
+                        all_wg_hop = false;
+                    }
                     route_edge_ids.push(te.edge_id.clone());
                     total_weight = total_weight.saturating_add(te.weight_ms);
                 } else {
+                    if classify_host_transport_with_cfg(cfg, &s.host) != "inner-wg" {
+                        all_wg_hop = false;
+                    }
                     route_edge_ids.push(format!("{prev}->{}:{}", s.alias, s.host));
                     total_weight = total_weight.saturating_add(s.rtt_ms.round() as u64);
                 }
@@ -528,7 +559,7 @@ pub fn build_topology_snapshot(
                 }
                 prev = s.alias.clone();
             }
-            let protection = if target_is_inner {
+            let protection = if all_wg_hop {
                 if cfg.mesh.rosenpass {
                     "wg-hop+rosenpass"
                 } else {
@@ -633,13 +664,12 @@ pub fn build_redacted_snapshot(full: &TopologySnapshotV2) -> RedactedTopologySna
 fn save_topology_cache(snap: &TopologySnapshotV2) -> Result<()> {
     let path = topology_cache_path()?;
     ensure_parent(&path)?;
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec_pretty(snap)?)?;
-    fs::rename(&tmp, &path)?;
+    write_private_file(&path, &serde_json::to_vec_pretty(snap)?)?;
     Ok(())
 }
 
-/// Syncs verified LSDB records bidirectionally over a single PQ-SSH `hop routed peer-sync` call.
+/// Syncs verified LSDB records bidirectionally over a single PQ-SSH `hop routed peer-sync` call
+/// with strict inner-mesh verification and a hard wall-clock deadline.
 fn sync_with_peer_once(
     cfg: &HopConfig,
     peer_alias: &str,
@@ -648,6 +678,18 @@ fn sync_with_peer_once(
     hub: &Arc<RoutedHub>,
 ) -> Result<usize> {
     let allow_inner = scope == LsaScope::Inner;
+    if allow_inner {
+        // Never transmit inner-scope LSAs without verifying active inner WireGuard mesh
+        crate::mesh::verify_inner_mesh_active(cfg, peer_alias)?;
+        let expected_mesh = cfg
+            .devices
+            .get(peer_alias)
+            .and_then(|d| d.clean_mesh_ip())
+            .with_context(|| format!("inner peer '{peer_alias}' missing mesh_ip"))?;
+        if peer_host != expected_mesh {
+            bail!("refusing inner sync to '{peer_alias}' over non-mesh host '{peer_host}'");
+        }
+    }
     let route = Route {
         target: peer_alias.to_string(),
         steps: vec![RouteStep {
@@ -671,6 +713,23 @@ fn sync_with_peer_once(
     let mut stdin = child.stdin.take().context("missing sync stdin")?;
     let stdout = child.stdout.take().context("missing sync stdout")?;
 
+    // Watchdog kills stalled SSH peer-sync children after PEER_SYNC_TIMEOUT
+    let done_flag = Arc::new(AtomicBool::new(false));
+    let child_arc = Arc::new(Mutex::new(child));
+    let done_w = Arc::clone(&done_flag);
+    let child_w = Arc::clone(&child_arc);
+    let watchdog = thread::spawn(move || {
+        let start = Instant::now();
+        while !done_w.load(Ordering::Relaxed) && start.elapsed() < PEER_SYNC_TIMEOUT {
+            thread::sleep(Duration::from_millis(100));
+        }
+        if !done_w.load(Ordering::Relaxed)
+            && let Ok(mut c) = child_w.lock()
+        {
+            let _ = c.kill();
+        }
+    });
+
     // Send our summary + all our valid records in scope
     let (summary, records) = {
         let guard = hub.state.read().map_err(|_| anyhow::anyhow!("lock poisoned"))?;
@@ -685,19 +744,22 @@ fn sync_with_peer_once(
         )
     };
     let sum_line = serde_json::to_string(&SyncWireMsg::Summary { entries: summary })?;
-    writeln!(stdin, "{sum_line}")?;
+    let _ = writeln!(stdin, "{sum_line}");
     for r in records {
-        let line = serde_json::to_string(&SyncWireMsg::Lsa { record: Box::new(r) })?;
-        writeln!(stdin, "{line}")?;
+        if let Ok(line) = serde_json::to_string(&SyncWireMsg::Lsa { record: Box::new(r) }) {
+            let _ = writeln!(stdin, "{line}");
+        }
     }
-    writeln!(stdin, "{}", serde_json::to_string(&SyncWireMsg::Done)?)?;
-    stdin.flush()?;
+    if let Ok(done) = serde_json::to_string(&SyncWireMsg::Done) {
+        let _ = writeln!(stdin, "{done}");
+    }
+    let _ = stdin.flush();
     drop(stdin);
 
     let mut accepted = 0usize;
-    let reader = BufReader::new(stdout);
-    for line in reader.lines().take(256) {
-        let Ok(raw) = line else {
+    let mut reader = BufReader::new(stdout);
+    for _ in 0..MAX_SYNC_MESSAGES {
+        let Ok(Some(raw)) = read_bounded_line(&mut reader, MAX_SYNC_LINE_BYTES) else {
             break;
         };
         if raw.trim().is_empty() {
@@ -722,8 +784,42 @@ fn sync_with_peer_once(
             SyncWireMsg::Summary { .. } => {}
         }
     }
-    let _ = child.wait();
+    done_flag.store(true, Ordering::Relaxed);
+    if let Ok(mut c) = child_arc.lock() {
+        let _ = c.wait();
+    }
+    let _ = watchdog.join();
     Ok(accepted)
+}
+
+/// Verifies that an inbound SSH `peer-sync --scope inner` session arrived strictly over the
+/// inner WireGuard mesh subnet (`cfg.mesh.subnet`), matching `hop vault rpc` transport enforcement.
+fn verify_inbound_inner_ssh_transport(cfg: &HopConfig) -> Result<()> {
+    let Ok(ssh_conn) = std::env::var("SSH_CONNECTION") else {
+        // Non-SSH local invocation: require local node to be inner
+        if !cfg.is_device_inner(&cfg.self_label()) {
+            bail!("outer-tier node cannot serve inner-scope peer-sync");
+        }
+        return Ok(());
+    };
+    let parts: Vec<&str> = ssh_conn.split_whitespace().collect();
+    if parts.len() < 4 {
+        bail!("malformed SSH_CONNECTION for inner peer-sync");
+    }
+    let client_ip: IpAddr = parts[0]
+        .parse()
+        .context("invalid client IP in SSH_CONNECTION")?;
+    let server_ip: IpAddr = parts[2]
+        .parse()
+        .context("invalid server IP in SSH_CONNECTION")?;
+    let (net, prefix) = parse_cidr(&cfg.mesh.subnet)?;
+    if !ip_in_cidr(client_ip, net, prefix) || !ip_in_cidr(server_ip, net, prefix) {
+        bail!(
+            "refusing inner-scope peer-sync from outer SSH connection ({client_ip} -> {server_ip}, required subnet {})",
+            cfg.mesh.subnet
+        );
+    }
+    Ok(())
 }
 
 /// Server-side handler for bidirectional LSA exchange over PQ-SSH (`hop routed peer-sync`).
@@ -734,6 +830,9 @@ pub fn cmd_routed_peer_sync(cfg: &HopConfig, scope_str: &str) -> Result<()> {
         other => bail!("invalid --scope '{other}' (expected 'inner' or 'outer')"),
     };
     let allow_inner = scope == LsaScope::Inner;
+    if allow_inner {
+        verify_inbound_inner_ssh_transport(cfg)?;
+    }
     let _ = ensure_local_lsa_keypair(false);
     let mut lsdb = Lsdb::load_with_cached_records(cfg)?;
 
@@ -757,10 +856,11 @@ pub fn cmd_routed_peer_sync(cfg: &HopConfig, scope_str: &str) -> Result<()> {
         }
     }
 
-    // Read inbound peer records
+    // Read inbound peer records with strict per-line byte bound
     let stdin = io::stdin().lock();
-    for line in BufReader::new(stdin).lines().take(256) {
-        let Ok(raw) = line else {
+    let mut reader = BufReader::new(stdin);
+    for _ in 0..MAX_SYNC_MESSAGES {
+        let Ok(Some(raw)) = read_bounded_line(&mut reader, MAX_SYNC_LINE_BYTES) else {
             break;
         };
         if raw.trim().is_empty() {
@@ -852,6 +952,12 @@ pub fn cmd_routed_run(cfg: &HopConfig) -> Result<()> {
     let boot_epoch = now_unix();
     let lsdb = Lsdb::load_with_cached_records(cfg)?;
     let initial_snap = build_topology_snapshot(cfg, &lsdb, boot_epoch, 0);
+
+    // Bind listener BEFORE writing the token file so a duplicate daemon cannot clobber a live token
+    let bind_addr = format!("{}:{}", cfg.routing.http_bind, cfg.routing.http_port);
+    let listener = TcpListener::bind(&bind_addr)
+        .with_context(|| format!("failed binding hop routed HTTP/SSE server on {bind_addr}"))?;
+
     let http_token = random_hex_token(24)?;
     write_token_file(&routed_token_path()?, &http_token)?;
 
@@ -867,14 +973,14 @@ pub fn cmd_routed_run(cfg: &HopConfig) -> Result<()> {
         }),
         notify: (Mutex::new(0), Condvar::new()),
         http_token: http_token.clone(),
+        http_bind: cfg.routing.http_bind.clone(),
+        http_port: cfg.routing.http_port,
+        active_conns: AtomicUsize::new(0),
     });
 
     let running = Arc::new(AtomicBool::new(true));
 
-    // Spawn local HTTP + SSE dashboard server on configured bind:port (default 127.0.0.1:7781)
-    let bind_addr = format!("{}:{}", cfg.routing.http_bind, cfg.routing.http_port);
-    let listener = TcpListener::bind(&bind_addr)
-        .with_context(|| format!("failed binding hop routed HTTP/SSE server on {bind_addr}"))?;
+    // Spawn bounded local HTTP + SSE dashboard server on configured bind:port (default 127.0.0.1:7781)
     let hub_http = Arc::clone(&hub);
     let run_http = Arc::clone(&running);
     thread::spawn(move || {
@@ -882,11 +988,29 @@ pub fn cmd_routed_run(cfg: &HopConfig) -> Result<()> {
             if !run_http.load(Ordering::Relaxed) {
                 break;
             }
-            if let Ok(stream) = incoming {
+            if let Ok(mut stream) = incoming {
+                let prev = hub_http.active_conns.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_HTTP_CONNS {
+                    hub_http.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    let _ = write_http_resp(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "application/json",
+                        None,
+                        br#"{"error":"too_many_connections"}"#,
+                    );
+                    continue;
+                }
                 let h = Arc::clone(&hub_http);
-                thread::spawn(move || {
-                    let _ = handle_http_client(stream, &h);
-                });
+                if thread::Builder::new()
+                    .spawn(move || {
+                        let _ = handle_http_client(stream, &h);
+                        h.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    })
+                    .is_err()
+                {
+                    hub_http.active_conns.fetch_sub(1, Ordering::AcqRel);
+                }
             }
         }
     });
@@ -899,8 +1023,9 @@ pub fn cmd_routed_run(cfg: &HopConfig) -> Result<()> {
     let probe_interval = Duration::from_secs(cfg.routing.probe_interval_secs.clamp(5, 120));
     let mut last_probe = Instant::now() - probe_interval;
     let mut last_carrier_state: BTreeMap<String, bool> = BTreeMap::new();
+    let mut peer_offset: usize = 0;
 
-    // Main lightweight event loop: 1s carrier check + periodic probe & outbound peer sync
+    // Main lightweight event loop: 1s carrier check + periodic lock-free probe & parallel peer sync
     while running.load(Ordering::Relaxed) {
         let mut carrier_changed = false;
         for iface in &cfg.routing.egress_interfaces {
@@ -914,16 +1039,21 @@ pub fn cmd_routed_run(cfg: &HopConfig) -> Result<()> {
             last_probe = Instant::now();
             let mut changed = false;
 
-            // 1. Measure local outgoing parallel edges & sign replacement LSAs if material change
-            let (inner_edges, outer_edges) = {
-                let Ok(mut guard) = hub.state.write() else {
+            // Prune expired records first so expired remote routes never linger as reachable
+            if let Ok(mut guard) = hub.state.write()
+                && guard.lsdb.prune_expired() > 0
+            {
+                changed = true;
+            }
+
+            // 1. Measure local outgoing parallel edges LOCK-FREE (never block HTTP/SSE readers)
+            let (cfg_snap, mut sm_snap) = {
+                let Ok(guard) = hub.state.read() else {
                     break;
                 };
-                let mut sm = std::mem::take(&mut guard.smoothed_rtt);
-                let res = measure_local_edges(&guard.cfg, &mut sm);
-                guard.smoothed_rtt = sm;
-                res
+                (guard.cfg.clone(), guard.smoothed_rtt.clone())
             };
+            let (inner_edges, outer_edges) = measure_local_edges(&cfg_snap, &mut sm_snap);
 
             let now_s = now_unix();
             let self_lbl = cfg.self_label();
@@ -933,6 +1063,7 @@ pub fn cmd_routed_run(cfg: &HopConfig) -> Result<()> {
                 let Ok(mut guard) = hub.state.write() else {
                     break;
                 };
+                guard.smoothed_rtt = sm_snap;
                 let st = &mut *guard;
                 if self_is_inner
                     && should_republish_lsa(
@@ -956,21 +1087,42 @@ pub fn cmd_routed_run(cfg: &HopConfig) -> Result<()> {
                 }
             }
 
-            // 2. Outbound bidirectional sync with up to 3 preferred/reachable peers
+            // 2. Outbound parallel bidirectional sync with rotating window of up to 3 peers
+            // so down preferred peers can never starve reachable peers later in the list.
             let sync_peers = select_control_peers(cfg);
-            for (p_alias, p_host, scope) in sync_peers.into_iter().take(3) {
-                if let Ok(n) = sync_with_peer_once(cfg, &p_alias, &p_host, scope, &hub)
-                    && n > 0
-                {
-                    changed = true;
+            if !sync_peers.is_empty() {
+                let count = sync_peers.len().min(3);
+                let mut batch = Vec::with_capacity(count);
+                for i in 0..count {
+                    batch.push(sync_peers[(peer_offset + i) % sync_peers.len()].clone());
+                }
+                peer_offset = (peer_offset + count) % sync_peers.len();
+
+                let mut handles = Vec::with_capacity(batch.len());
+                for (p_alias, p_host, scope) in batch {
+                    let cfg_c = cfg.clone();
+                    let hub_c = Arc::clone(&hub);
+                    handles.push(thread::spawn(move || {
+                        sync_with_peer_once(&cfg_c, &p_alias, &p_host, scope, &hub_c).unwrap_or(0)
+                    }));
+                }
+                for h in handles {
+                    if h.join().ok().is_some_and(|n| n > 0) {
+                        changed = true;
+                    }
                 }
             }
 
-            // Also pick up any newly synced records pushed by inbound peer-sync RPCs
+            // Pick up any newly synced records OR quarantine flags written by inbound peer-sync RPCs
             if let Ok(disk_lsdb) = Lsdb::load_with_cached_records(cfg)
                 && let Ok(mut guard) = hub.state.write()
             {
                 let st = &mut *guard;
+                let before_q = st.lsdb.quarantined_origins(&st.cfg);
+                st.lsdb.merge_and_save_hwm();
+                if st.lsdb.quarantined_origins(&st.cfg) != before_q {
+                    changed = true;
+                }
                 for rec in disk_lsdb.records_for_scope(true) {
                     let allow_in = rec.scope == LsaScope::Inner;
                     if let Ok(IngestOutcome::AcceptedNew | IngestOutcome::QuarantinedEquivocation) =
@@ -1005,10 +1157,9 @@ fn select_control_peers(cfg: &HopConfig) -> Vec<(String, String, LsaScope)> {
             && let Some(dev) = cfg.devices.get(alias)
         {
             let is_in = self_is_inner && dev.is_inner(false);
+            // Inner sync strictly requires mesh_ip (never fall back to outer host)
             let host = if is_in {
-                dev.clean_mesh_ip()
-                    .map(str::to_string)
-                    .or_else(|| dev.effective_hosts(cfg, false).into_iter().next())
+                dev.clean_mesh_ip().map(str::to_string)
             } else {
                 dev.effective_hosts(cfg, false).into_iter().next()
             };
@@ -1037,9 +1188,7 @@ fn select_control_peers(cfg: &HopConfig) -> Vec<(String, String, LsaScope)> {
             continue;
         }
         let host = if is_in {
-            dev.clean_mesh_ip()
-                .map(str::to_string)
-                .or_else(|| dev.effective_hosts(cfg, false).into_iter().next())
+            dev.clean_mesh_ip().map(str::to_string)
         } else {
             dev.effective_hosts(cfg, false).into_iter().next()
         };
@@ -1058,14 +1207,47 @@ fn select_control_peers(cfg: &HopConfig) -> Vec<(String, String, LsaScope)> {
     ordered
 }
 
+fn read_http_request_head(stream: &mut TcpStream) -> Result<String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    while buf.len() < 8192 {
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn host_header_allowed(hub: &RoutedHub, host_hdr: Option<&str>) -> bool {
+    let Some(raw) = host_hdr.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let port = hub.http_port;
+    let bound = format!("{}:{port}", hub.http_bind);
+    let allowed = [
+        bound.as_str(),
+        hub.http_bind.as_str(),
+        &format!("127.0.0.1:{port}"),
+        "127.0.0.1",
+        &format!("localhost:{port}"),
+        "localhost",
+        &format!("[::1]:{port}"),
+        "[::1]",
+    ];
+    allowed.iter().any(|a| raw.eq_ignore_ascii_case(a))
+}
+
 fn handle_http_client(mut stream: TcpStream, hub: &Arc<RoutedHub>) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut req_buf = [0u8; 4096];
-    let n = stream.read(&mut req_buf)?;
-    if n == 0 {
+    let req_str = read_http_request_head(&mut stream)?;
+    if req_str.is_empty() {
         return Ok(());
     }
-    let req_str = String::from_utf8_lossy(&req_buf[..n]);
     let mut lines = req_str.lines();
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
@@ -1081,6 +1263,8 @@ fn handle_http_client(mut stream: TcpStream, hub: &Arc<RoutedHub>) -> Result<()>
         );
     }
 
+    let mut host_header: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
     let mut auth_header: Option<String> = None;
     let mut cookie_header: Option<String> = None;
     let mut last_event_id: Option<String> = None;
@@ -1092,6 +1276,8 @@ fn handle_http_client(mut stream: TcpStream, hub: &Arc<RoutedHub>) -> Result<()>
             let kl = k.trim().to_ascii_lowercase();
             let val = v.trim().to_string();
             match kl.as_str() {
+                "host" => host_header = Some(val),
+                "sec-fetch-site" => sec_fetch_site = Some(val),
                 "authorization" => auth_header = Some(val),
                 "cookie" => cookie_header = Some(val),
                 "last-event-id" => last_event_id = Some(val),
@@ -1100,25 +1286,70 @@ fn handle_http_client(mut stream: TcpStream, hub: &Arc<RoutedHub>) -> Result<()>
         }
     }
 
-    let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+    // Reject DNS rebinding & cross-site requests strictly
+    if !host_header_allowed(hub, host_header.as_deref()) {
+        return write_http_resp(
+            &mut stream,
+            "403 Forbidden",
+            "application/json",
+            None,
+            br#"{"error":"invalid_host"}"#,
+        );
+    }
+    if let Some(ref sfs) = sec_fetch_site
+        && !matches!(sfs.to_ascii_lowercase().as_str(), "same-origin" | "none")
+    {
+        return write_http_resp(
+            &mut stream,
+            "403 Forbidden",
+            "application/json",
+            None,
+            br#"{"error":"cross_site_forbidden"}"#,
+        );
+    }
 
-    // Same-origin dashboard page sets HttpOnly SameSite=Strict session cookie automatically
-    if path == "/" || path == "/index.html" {
+    let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+    let query_token = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("token="));
+
+    // Authenticated bootstrap: GET /?token=<valid_token> sets HttpOnly SameSite=Strict cookie and redirects to /
+    if (path == "/" || path == "/index.html")
+        && let Some(tok) = query_token
+        && constant_time_eq(tok.trim().as_bytes(), hub.http_token.as_bytes())
+    {
         let cookie = format!(
             "hop_sid={}; HttpOnly; SameSite=Strict; Path=/",
             hub.http_token
         );
+        let hdr = format!(
+            "HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: {cookie}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(hdr.as_bytes())?;
+        stream.flush()?;
+        return Ok(());
+    }
+
+    let authed = is_http_authorized(&hub.http_token, auth_header.as_deref(), cookie_header.as_deref());
+    if path == "/" || path == "/index.html" {
+        if !authed {
+            return write_http_resp(
+                &mut stream,
+                "401 Unauthorized",
+                "text/html; charset=utf-8",
+                None,
+                UNLOCK_HTML.as_bytes(),
+            );
+        }
         return write_http_resp(
             &mut stream,
             "200 OK",
             "text/html; charset=utf-8",
-            Some(&cookie),
+            None,
             DASHBOARD_HTML.as_bytes(),
         );
     }
 
-    // Check auth (HttpOnly cookie OR Authorization: Bearer <token>)
-    let authed = is_http_authorized(&hub.http_token, auth_header.as_deref(), cookie_header.as_deref());
     if !authed {
         return write_http_resp(
             &mut stream,
@@ -1137,7 +1368,7 @@ fn handle_http_client(mut stream: TcpStream, hub: &Arc<RoutedHub>) -> Result<()>
                 .map_err(|_| anyhow::anyhow!("lock poisoned"))?
                 .latest_snapshot
                 .clone();
-            let body = if query.contains("view=redacted") {
+            let body = if query.split('&').any(|kv| kv == "view=redacted") {
                 serde_json::to_vec(&build_redacted_snapshot(&snap))?
             } else {
                 serde_json::to_vec(&snap)?
@@ -1163,12 +1394,13 @@ fn handle_http_client(mut stream: TcpStream, hub: &Arc<RoutedHub>) -> Result<()>
             write_http_resp(&mut stream, "200 OK", "application/json", None, &body)
         }
         "/v1/topology/events" => {
+            let redacted_view = query.split('&').any(|kv| kv == "view=redacted");
             let query_cursor = query
                 .split('&')
                 .find_map(|kv| kv.strip_prefix("cursor="))
                 .map(str::to_string)
                 .or(last_event_id);
-            stream_topology_sse(stream, hub, query_cursor.as_deref())
+            stream_topology_sse(stream, hub, query_cursor.as_deref(), redacted_view)
         }
         _ => write_http_resp(
             &mut stream,
@@ -1231,11 +1463,33 @@ fn write_http_resp(
     Ok(())
 }
 
+fn parse_sse_cursor(cur: &str, expected_boot: u64) -> Option<u64> {
+    let parts: Vec<&str> = cur.trim().split(':').collect();
+    match parts.as_slice() {
+        [_, boot_s, _, rev_s] => {
+            if boot_s.parse::<u64>().ok() == Some(expected_boot) {
+                rev_s.parse::<u64>().ok()
+            } else {
+                None
+            }
+        }
+        [boot_s, rev_s] => {
+            if boot_s.parse::<u64>().ok() == Some(expected_boot) {
+                rev_s.parse::<u64>().ok()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Atomic initial snapshot + ordered SSE event stream keyed by opaque `(node:boot_epoch:view:rev)` cursor.
 fn stream_topology_sse(
     mut stream: TcpStream,
     hub: &Arc<RoutedHub>,
     client_cursor: Option<&str>,
+    redacted_view: bool,
 ) -> Result<()> {
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -1245,55 +1499,60 @@ fn stream_topology_sse(
     stream.flush()?;
 
     // Atomically read initial snapshot & cursor
-    let (mut last_sent_rev, boot_epoch, init_payload) = {
+    let (mut last_sent_rev, boot_epoch, self_node, init_payload) = {
         let guard = hub
             .state
             .read()
             .map_err(|_| anyhow::anyhow!("lock poisoned"))?;
         let snap = guard.latest_snapshot.clone();
-        let json = serde_json::to_string(&snap)?;
-        (snap.revision, guard.boot_epoch, json)
+        let json = if redacted_view {
+            serde_json::to_string(&build_redacted_snapshot(&snap))?
+        } else {
+            serde_json::to_string(&snap)?
+        };
+        (snap.revision, guard.boot_epoch, snap.self_node.clone(), json)
     };
+    let view_label = if redacted_view { "redacted" } else { "inner" };
+    let make_id = |rev: u64| format!("{self_node}:{boot_epoch}:{view_label}:{rev}");
 
     // If client supplied a cursor from the SAME boot_epoch still inside our ring buffer, replay deltas;
     // otherwise emit a fresh atomic `event: snapshot` so restarts or lagged clients resync cleanly.
     let mut replayed = false;
-    if let Some(cur) = client_cursor {
-        let parts: Vec<&str> = cur.split(':').collect();
-        if parts.len() == 4
-            && parts[1].parse::<u64>().ok() == Some(boot_epoch)
-            && let Ok(client_rev) = parts[3].parse::<u64>()
-        {
-            let guard = hub
-                .state
-                .read()
-                .map_err(|_| anyhow::anyhow!("lock poisoned"))?;
-            let oldest_in_ring = guard.event_ring.front().map(|(r, _)| *r).unwrap_or(u64::MAX);
-            if client_rev >= oldest_in_ring.saturating_sub(1) && client_rev <= guard.revision {
-                let to_send: Vec<(u64, String)> = guard
-                    .event_ring
-                    .iter()
-                    .filter(|(r, _)| *r > client_rev)
-                    .cloned()
-                    .collect();
-                drop(guard);
-                for (r, payload) in to_send {
-                    write!(
-                        stream,
-                        "id: {boot_epoch}:{r}\nevent: delta\ndata: {payload}\n\n"
-                    )?;
-                    last_sent_rev = r;
-                }
-                stream.flush()?;
-                replayed = true;
+    if !redacted_view
+        && let Some(cur) = client_cursor
+        && let Some(client_rev) = parse_sse_cursor(cur, boot_epoch)
+    {
+        let guard = hub
+            .state
+            .read()
+            .map_err(|_| anyhow::anyhow!("lock poisoned"))?;
+        let oldest_in_ring = guard.event_ring.front().map(|(r, _)| *r).unwrap_or(u64::MAX);
+        if client_rev >= oldest_in_ring.saturating_sub(1) && client_rev <= guard.revision {
+            let to_send: Vec<(u64, String)> = guard
+                .event_ring
+                .iter()
+                .filter(|(r, _)| *r > client_rev)
+                .cloned()
+                .collect();
+            drop(guard);
+            for (r, payload) in to_send {
+                write!(
+                    stream,
+                    "id: {}\nevent: delta\ndata: {payload}\n\n",
+                    make_id(r)
+                )?;
+                last_sent_rev = r;
             }
+            stream.flush()?;
+            replayed = true;
         }
     }
 
     if !replayed {
         write!(
             stream,
-            "id: {boot_epoch}:{last_sent_rev}\nevent: snapshot\ndata: {init_payload}\n\n"
+            "id: {}\nevent: snapshot\ndata: {init_payload}\n\n",
+            make_id(last_sent_rev)
         )?;
         stream.flush()?;
     }
@@ -1320,6 +1579,28 @@ fn stream_topology_sse(
             continue;
         }
 
+        if redacted_view {
+            let snap = hub
+                .state
+                .read()
+                .map_err(|_| anyhow::anyhow!("lock poisoned"))?
+                .latest_snapshot
+                .clone();
+            let payload = serde_json::to_string(&build_redacted_snapshot(&snap))?;
+            if write!(
+                stream,
+                "id: {}\nevent: snapshot\ndata: {payload}\n\n",
+                make_id(snap.revision)
+            )
+            .is_err()
+                || stream.flush().is_err()
+            {
+                break;
+            }
+            last_sent_rev = snap.revision;
+            continue;
+        }
+
         let batch: Vec<(u64, String)> = {
             let guard = hub
                 .state
@@ -1342,8 +1623,8 @@ fn stream_topology_sse(
             let payload = serde_json::to_string(&snap)?;
             if write!(
                 stream,
-                "id: {}:{}\nevent: snapshot\ndata: {payload}\n\n",
-                snap.boot_epoch, snap.revision
+                "id: {}\nevent: snapshot\ndata: {payload}\n\n",
+                make_id(snap.revision)
             )
             .is_err()
                 || stream.flush().is_err()
@@ -1355,7 +1636,8 @@ fn stream_topology_sse(
             for (r, payload) in batch {
                 if write!(
                     stream,
-                    "id: {boot_epoch}:{r}\nevent: delta\ndata: {payload}\n\n"
+                    "id: {}\nevent: delta\ndata: {payload}\n\n",
+                    make_id(r)
                 )
                 .is_err()
                 {
@@ -1468,9 +1750,14 @@ fn cmd_graph_watch(cfg: &HopConfig, redacted: bool) -> Result<()> {
     let addr = format!("{}:{}", cfg.routing.http_bind, cfg.routing.http_port);
     let mut stream = TcpStream::connect(&addr)
         .with_context(|| format!("failed connecting to hop routed at http://{addr}"))?;
+    let path = if redacted {
+        "/v1/topology/events?view=redacted"
+    } else {
+        "/v1/topology/events"
+    };
     write!(
         stream,
-        "GET /v1/topology/events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\n\r\n",
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\n\r\n",
         token.trim()
     )?;
     stream.flush()?;
@@ -1624,9 +1911,21 @@ pub fn cmd_routed_service(cfg: &HopConfig, action: &str) -> Result<()> {
         };
         match action {
             "install" => {
+                if is_root {
+                    use std::os::unix::fs::MetadataExt;
+                    let meta = fs::metadata(&hop_bin).with_context(|| {
+                        format!("failed inspecting {}", hop_bin.display())
+                    })?;
+                    if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+                        bail!(
+                            "refusing to install root systemd unit for non-root or writable binary {} (install root-owned 0755 binary to /usr/local/bin/hop first)",
+                            hop_bin.display()
+                        );
+                    }
+                }
                 ensure_parent(&unit_path)?;
                 let unit = format!(
-                    "[Unit]\nDescription=hop multigraph link-state routing daemon\nAfter=network-online.target\n\n[Service]\nExecStart={} routed run\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy={}\n",
+                    "[Unit]\nDescription=hop multigraph link-state routing daemon\nAfter=network-online.target\n\n[Service]\nExecStart=\"{}\" routed run\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy={}\n",
                     hop_bin.display(),
                     if is_root { "multi-user.target" } else { "default.target" }
                 );
@@ -1681,6 +1980,22 @@ fn now_unix_ms() -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
+
+const UNLOCK_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>hop topology auth</title>
+<style>body{background:#0b0f14;color:#e6edf3;font:14px ui-monospace,monospace;display:grid;place-items:center;height:100vh;margin:0}
+form{background:#121923;border:1px solid #1f2c3d;padding:24px;border-radius:8px;display:flex;flex-direction:column;gap:12px;width:360px}
+input{background:#0b0f14;color:#e6edf3;border:1px solid #1f2c3d;padding:8px;border-radius:4px;font:inherit}
+button{background:#34d399;color:#0b0f14;border:0;padding:8px;border-radius:4px;font:inherit;font-weight:700;cursor:pointer}
+p{color:#8b9cb3;font-size:12px;margin:0}</style></head>
+<body><form method="GET" action="/">
+<strong>hop topology dashboard</strong>
+<p>Paste the local daemon token from <code>~/.cache/hop/routed-http.token</code> (sets an HttpOnly session cookie).</p>
+<input name="token" type="password" placeholder="daemon token" required autofocus>
+<button type="submit">Unlock</button>
+</form></body></html>
+"##;
 
 const DASHBOARD_HTML: &str = r##"<!doctype html>
 <html lang="en">
