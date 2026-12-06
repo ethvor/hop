@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod carrier;
 mod config;
 mod connect;
 mod graph;
@@ -124,6 +125,36 @@ enum Commands {
     Wake { device: String },
     /// Run a configured dual-boot/power target (e.g. `hop boot <device> <target>`)
     Boot { device: String, target: String },
+    /// Blind UDP datagram carrier for inner WireGuard + Rosenpass over outer relays
+    Carrier {
+        #[command(subcommand)]
+        action: CarrierAction,
+    },
+    /// Restricted enrolled-target TCP stream forwarder (used on relays for egress-bound legs)
+    Stream {
+        /// Enrolled target alias in this node's devices.toml
+        #[arg(long)]
+        target: String,
+        /// Specific enrolled host for target (defaults to first enrolled host)
+        #[arg(long)]
+        host: Option<String>,
+        /// Optional local OS egress interface to bind
+        #[arg(long)]
+        iface: Option<String>,
+    },
+    /// Internal linear 2..=64 hop SSH proxy-chain executor
+    #[command(hide = true)]
+    ProxyChain {
+        #[arg(long = "hop", required = true)]
+        hops: Vec<String>,
+        #[arg(long)]
+        batch: bool,
+    },
+    /// Internal flat Unix-socket stdio bridge for proxy-chain
+    #[command(hide = true)]
+    UnixCat {
+        sock: std::path::PathBuf,
+    },
     /// Manage the zero-trust inner WireGuard pairwise-PSK mesh (`inner` tier devices only)
     Mesh {
         #[command(subcommand)]
@@ -460,6 +491,37 @@ enum ServeAction {
 }
 
 #[derive(Subcommand)]
+enum CarrierAction {
+    /// Serve an enrolled opaque carrier handle on a relay/ingress node (reads [carrier_handles])
+    Serve {
+        #[arg(long)]
+        handle: String,
+    },
+    /// Dial an inner peer over a blind UDP carrier across 1..=64 relay hops (including outer relays)
+    Dial {
+        /// Inner peer alias
+        peer: String,
+        /// Opaque carrier handle enrolled on the destination relay/ingress
+        #[arg(long)]
+        handle: String,
+        /// Ordered relay alias chain (comma-separated or repeated --via)
+        #[arg(long, value_delimiter = ',', required = true)]
+        via: Vec<String>,
+        /// Local loopback UDP port for WireGuard traffic (0 = ephemeral)
+        #[arg(long, default_value_t = 0)]
+        wg_port: u16,
+        /// Local loopback UDP port for Rosenpass traffic (0 = ephemeral)
+        #[arg(long, default_value_t = 0)]
+        rp_port: u16,
+        /// Automatically apply `wg set ... endpoint 127.0.0.1:<wg_port>` (requires wg privileges)
+        #[arg(long)]
+        apply_wg: bool,
+    },
+    /// Show active local blind UDP carriers
+    Status,
+}
+
+#[derive(Subcommand)]
 enum DaemonAction {
     /// Install and start the user-level `hop serve watch` background service
     Install {
@@ -503,6 +565,11 @@ fn main() -> Result<()> {
             VaultAgentAction::Status => vault_agent::cmd_agent_status(cli.json),
             VaultAgentAction::Run => vault_agent::cmd_agent_run(),
         };
+    }
+
+    // Fast path for internal unix-cat without loading devices.toml
+    if let Commands::UnixCat { sock } = &cli.command {
+        return carrier::cmd_unix_cat(sock);
     }
 
     let cfg = load_config()?;
@@ -635,6 +702,25 @@ fn main() -> Result<()> {
         },
         Commands::Wake { device } => connect::cmd_wake(&cfg, &device)?,
         Commands::Boot { device, target } => connect::cmd_boot(&cfg, &device, &target)?,
+        Commands::Carrier { action } => match action {
+            CarrierAction::Serve { handle } => carrier::cmd_carrier_serve(&cfg, &handle)?,
+            CarrierAction::Dial {
+                peer,
+                handle,
+                via,
+                wg_port,
+                rp_port,
+                apply_wg,
+            } => carrier::cmd_carrier_dial(&cfg, &peer, &handle, &via, wg_port, rp_port, apply_wg)?,
+            CarrierAction::Status => carrier::cmd_carrier_status(cli.json)?,
+        },
+        Commands::Stream {
+            target,
+            host,
+            iface,
+        } => carrier::cmd_stream(&cfg, &target, host.as_deref(), iface.as_deref())?,
+        Commands::ProxyChain { hops, batch } => carrier::cmd_proxy_chain(&cfg, &hops, batch)?,
+        Commands::UnixCat { .. } => unreachable!("handled before config load"),
         Commands::Mesh { action } => match action {
             MeshAction::Init { ip, force } => mesh::cmd_mesh_init(&cfg, ip.as_deref(), force)?,
             MeshAction::Psk {

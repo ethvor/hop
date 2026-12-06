@@ -1,15 +1,21 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(target_os = "macos")]
+use std::num::NonZeroU32;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-use crate::config::{Device, HopConfig, edges_cache_path, ensure_parent, parse_cloudflare_host};
+use crate::config::{
+    Device, HopConfig, classify_host_transport_with_cfg, edges_cache_path, ensure_parent,
+    parse_cloudflare_host, validate_interface_name,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Edge {
@@ -17,6 +23,46 @@ pub struct Edge {
     pub to: String,
     pub host: String,
     pub rtt_ms: f64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub edge_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub observation_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_ms: Option<u64>,
+}
+
+impl Edge {
+    pub fn effective_weight_tenths(&self) -> u64 {
+        if let Some(w) = self.weight_ms {
+            return w.saturating_mul(10);
+        }
+        let pref = transport_preference_ms(&self.transport);
+        rtt_to_tenths(self.rtt_ms).saturating_add(pref.saturating_mul(10))
+    }
+}
+
+pub fn transport_preference_ms(transport: &str) -> u64 {
+    match transport {
+        "inner-wg" | "wg-hop" => 0,
+        "lan" => 2,
+        "tailscale" | "vpn/zt" => 8,
+        "cloudflare" | "cf" => 35,
+        "carrier" => 12,
+        _ => 5,
+    }
+}
+
+pub fn compute_edge_weight_ms(transport: &str, rtt_ms: f64) -> u64 {
+    let base = if rtt_ms.is_finite() && rtt_ms >= 0.0 {
+        rtt_ms.round() as u64
+    } else {
+        10_000
+    };
+    base.saturating_add(transport_preference_ms(transport))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +90,8 @@ pub struct RouteStep {
     pub alias: String,
     pub host: String,
     pub rtt_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_binding: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,16 +164,248 @@ impl Route {
     }
 }
 
-/// Measures TCP port-22 RTT to a single host (1 RTT = live TCP SYN/SYN-ACK time).
-pub fn measure_tcp_rtt(host: &str, port: u16, timeout: Duration) -> Option<f64> {
-    let addrs: Vec<_> = (host, port).to_socket_addrs().ok()?.collect();
-    for addr in addrs {
-        let start = Instant::now();
-        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
-            return Some((start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
+/// Returns `true` when the named local OS network interface currently has carrier UP.
+/// On Linux reads `/sys/class/net/<iface>/carrier` (zero subprocess); on macOS parses `ifconfig -v`.
+pub fn interface_carrier_up(iface: &str) -> bool {
+    let Ok(clean) = validate_interface_name(iface) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = fs::read_to_string(format!("/sys/class/net/{clean}/carrier")) {
+            return raw.trim() == "1";
+        }
+        if let Ok(raw) = fs::read_to_string(format!("/sys/class/net/{clean}/operstate")) {
+            let st = raw.trim();
+            return st == "up" || st == "unknown";
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(out) = Command::new("/sbin/ifconfig")
+            .args(["-v", clean])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let has_up = text
+            .lines()
+            .next()
+            .is_some_and(|l| l.contains("<UP,") || l.contains(",UP,") || l.contains(",UP>"));
+        if !has_up {
+            return false;
+        }
+        if let Some(status_line) = text.lines().find(|l| l.trim_start().starts_with("status:")) {
+            return status_line.contains("active");
+        }
+        // Loopback / utun interfaces omit `status:` and are up when flags contain UP + RUNNING
+        text.lines()
+            .next()
+            .is_some_and(|l| l.contains("RUNNING"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = clean;
+        true
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_iface_index_and_ips(iface: &str) -> (Option<u32>, Vec<IpAddr>) {
+    let Ok(out) = Command::new("/sbin/ifconfig")
+        .args(["-v", iface])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return (None, Vec::new());
+    };
+    if !out.status.success() {
+        return (None, Vec::new());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut index = None;
+    let mut ips = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if i == 0
+            && let Some(pos) = line.rfind("index ")
+        {
+            let rest = &line[pos + 6..];
+            if let Some(tok) = rest.split_whitespace().next() {
+                index = tok.parse::<u32>().ok();
+            }
+        }
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("inet ")
+            && let Some(tok) = rest.split_whitespace().next()
+            && let Ok(ip) = tok.parse::<IpAddr>()
+        {
+            ips.push(ip);
+        } else if let Some(rest) = trimmed.strip_prefix("inet6 ")
+            && let Some(tok) = rest.split_whitespace().next()
+        {
+            let bare = tok.split('%').next().unwrap_or(tok);
+            if let Ok(ip) = bare.parse::<IpAddr>() {
+                ips.push(ip);
+            }
         }
     }
+    (index, ips)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_iface_ips(iface: &str) -> Vec<IpAddr> {
+    let Ok(out) = Command::new("ip")
+        .args(["-o", "addr", "show", "dev", iface])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut ips = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        for w in parts.windows(2) {
+            if (w[0] == "inet" || w[0] == "inet6")
+                && let Some(bare) = w[1].split('/').next()
+                && let Ok(ip) = bare.parse::<IpAddr>()
+            {
+                ips.push(ip);
+            }
+        }
+    }
+    ips
+}
+
+/// Connects a TCP stream to `(host, port)`, optionally bound to an exact OS egress interface
+/// using `SO_BINDTODEVICE` / source-IP bind (Linux) or `IP_BOUND_IF` / source-IP bind (macOS).
+pub fn connect_tcp_bound(
+    host: &str,
+    port: u16,
+    bind_iface: Option<&str>,
+    timeout: Duration,
+) -> Result<TcpStream> {
+    let clean_iface = match bind_iface {
+        Some(raw) if !raw.trim().is_empty() => Some(validate_interface_name(raw)?),
+        _ => None,
+    };
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .with_context(|| format!("failed resolving {host}:{port}"))?
+        .collect();
+    if addrs.is_empty() {
+        bail!("no socket addresses resolved for {host}:{port}");
+    }
+
+    let mut last_err: Option<anyhow::Error> = None;
+    for addr in addrs {
+        let Some(iface) = clean_iface else {
+            match TcpStream::connect_timeout(&addr, timeout) {
+                Ok(s) => return Ok(s),
+                Err(e) => {
+                    last_err = Some(e.into());
+                    continue;
+                }
+            }
+        };
+
+        let domain = if addr.is_ipv6() {
+            Domain::IPV6
+        } else {
+            Domain::IPV4
+        };
+        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+
+        #[cfg(target_os = "linux")]
+        {
+            if sock.bind_device(Some(iface.as_bytes())).is_err() {
+                // Non-root fallback: bind local IP of the requested interface
+                let local_ips = linux_iface_ips(iface);
+                if let Some(ip) = local_ips
+                    .into_iter()
+                    .find(|ip| ip.is_ipv6() == addr.is_ipv6())
+                {
+                    let _ = sock.bind(&SockAddr::from(SocketAddr::new(ip, 0)));
+                } else {
+                    last_err = Some(anyhow::anyhow!(
+                        "interface '{iface}' has no matching local IP for {addr}"
+                    ));
+                    continue;
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let (if_idx, local_ips) = macos_iface_index_and_ips(iface);
+            let mut bound = false;
+            if let Some(nz) = if_idx.and_then(NonZeroU32::new) {
+                let res = if addr.is_ipv6() {
+                    sock.bind_device_by_index_v6(Some(nz))
+                } else {
+                    sock.bind_device_by_index_v4(Some(nz))
+                };
+                if res.is_ok() {
+                    bound = true;
+                }
+            }
+            if let Some(ip) = local_ips
+                .into_iter()
+                .find(|ip| ip.is_ipv6() == addr.is_ipv6())
+                && sock.bind(&SockAddr::from(SocketAddr::new(ip, 0))).is_ok()
+            {
+                bound = true;
+            }
+            if !bound {
+                last_err = Some(anyhow::anyhow!(
+                    "failed binding socket to macOS interface '{iface}'"
+                ));
+                continue;
+            }
+        }
+
+        match sock.connect_timeout(&SockAddr::from(addr), timeout) {
+            Ok(()) => return Ok(sock.into()),
+            Err(e) => last_err = Some(e.into()),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed connecting to {host}:{port}")))
+}
+
+/// Measures TCP port-22 RTT to a single host with optional OS egress interface binding.
+pub fn measure_tcp_rtt_bound(
+    host: &str,
+    port: u16,
+    bind_iface: Option<&str>,
+    timeout: Duration,
+) -> Option<f64> {
+    if let Some(iface) = bind_iface
+        && !interface_carrier_up(iface)
+    {
+        return None;
+    }
+    let start = Instant::now();
+    if connect_tcp_bound(host, port, bind_iface, timeout).is_ok() {
+        return Some((start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
+    }
     None
+}
+
+/// Measures TCP port-22 RTT to a single host (1 RTT = live TCP SYN/SYN-ACK time).
+pub fn measure_tcp_rtt(host: &str, port: u16, timeout: Duration) -> Option<f64> {
+    measure_tcp_rtt_bound(host, port, None, timeout)
 }
 
 /// Probes a `cf://<hostname>` Cloudflare Access SSH endpoint via HTTPS status check.
@@ -159,6 +439,99 @@ pub fn probe_cloudflare_host(cf_host: &str, timeout: Duration) -> Option<f64> {
     Some(elapsed_ms.max(45.0))
 }
 
+/// Detailed probe result for one outgoing edge from this node.
+#[derive(Debug, Clone)]
+pub struct ProbedHostHit {
+    pub host: String,
+    pub rtt_ms: f64,
+    pub egress_binding: Option<String>,
+    pub observation_type: String,
+}
+
+/// Races all effective hosts (and configured parallel egress interfaces) for one device in parallel.
+pub fn probe_device_hosts_detailed(
+    cfg: &HopConfig,
+    dev: &Device,
+    is_self: bool,
+    timeout: Duration,
+) -> Vec<ProbedHostHit> {
+    let port = dev.ssh_port();
+    let hosts = dev.effective_hosts(cfg, is_self);
+    let preferred_mesh = dev
+        .is_inner(is_self)
+        .then(|| dev.clean_mesh_ip().map(str::to_string))
+        .flatten();
+
+    // Build candidate (host, Option<bind_iface>) pairs so parallel NICs (e.g. eth + wifi)
+    // are measured independently as separate directed edges.
+    let mut probes: Vec<(String, Option<String>)> = Vec::new();
+    let parallel_ifaces: Vec<String> = if !dev.interfaces.is_empty() {
+        dev.interfaces.clone()
+    } else if let Some(b) = dev.bind_interface.as_deref() {
+        vec![b.to_string()]
+    } else {
+        cfg.routing.egress_interfaces.clone()
+    };
+
+    for host in hosts {
+        let is_cf = parse_cloudflare_host(&host).is_some();
+        let is_mesh = preferred_mesh.as_deref() == Some(host.as_str());
+        if is_cf || is_mesh || parallel_ifaces.is_empty() {
+            probes.push((host, None));
+        } else {
+            for iface in &parallel_ifaces {
+                if interface_carrier_up(iface) {
+                    probes.push((host.clone(), Some(iface.clone())));
+                }
+            }
+            // Always keep an unbound fallback probe if none of the configured ifaces are active
+            if !probes.iter().any(|(h, _)| h == &host) {
+                probes.push((host, None));
+            }
+        }
+    }
+
+    let mut handles = Vec::with_capacity(probes.len());
+    for (host, bind_iface) in probes {
+        handles.push(thread::spawn(move || {
+            if let Some(cf_host) = parse_cloudflare_host(&host) {
+                probe_cloudflare_host(cf_host, timeout.max(Duration::from_millis(1800))).map(
+                    |rtt| ProbedHostHit {
+                        host,
+                        rtt_ms: rtt,
+                        egress_binding: None,
+                        observation_type: "cf_http_hint".to_string(),
+                    },
+                )
+            } else {
+                measure_tcp_rtt_bound(&host, port, bind_iface.as_deref(), timeout).map(|rtt| {
+                    ProbedHostHit {
+                        host,
+                        rtt_ms: rtt,
+                        egress_binding: bind_iface,
+                        observation_type: "tcp_connect".to_string(),
+                    }
+                })
+            }
+        }));
+    }
+
+    let mut hits: Vec<ProbedHostHit> = handles
+        .into_iter()
+        .filter_map(|h| h.join().ok().flatten())
+        .collect();
+    hits.sort_by(|a, b| {
+        let a_mesh = preferred_mesh.as_deref() == Some(a.host.as_str());
+        let b_mesh = preferred_mesh.as_deref() == Some(b.host.as_str());
+        match (a_mesh, b_mesh) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            _ => a.rtt_ms.total_cmp(&b.rtt_ms),
+        }
+    });
+    hits
+}
+
 /// Races all effective hosts for one device in parallel and returns all reachable hosts.
 /// For `inner` devices, a reachable `mesh_ip` (inner WireGuard PSK tunnel) is strictly preferred first.
 pub fn probe_device_hosts(
@@ -167,37 +540,10 @@ pub fn probe_device_hosts(
     is_self: bool,
     timeout: Duration,
 ) -> Vec<(String, f64)> {
-    let port = dev.ssh_port();
-    let hosts = dev.effective_hosts(cfg, is_self);
-    let preferred_mesh = dev
-        .is_inner(is_self)
-        .then(|| dev.clean_mesh_ip().map(str::to_string))
-        .flatten();
-    let mut handles = Vec::with_capacity(hosts.len());
-    for host in hosts {
-        handles.push(thread::spawn(move || {
-            if let Some(cf_host) = parse_cloudflare_host(&host) {
-                probe_cloudflare_host(cf_host, timeout.max(Duration::from_millis(1800)))
-                    .map(|rtt| (host, rtt))
-            } else {
-                measure_tcp_rtt(&host, port, timeout).map(|rtt| (host, rtt))
-            }
-        }));
-    }
-    let mut hits: Vec<(String, f64)> = handles
+    probe_device_hosts_detailed(cfg, dev, is_self, timeout)
         .into_iter()
-        .filter_map(|h| h.join().ok().flatten())
-        .collect();
-    hits.sort_by(|a, b| {
-        let a_mesh = preferred_mesh.as_deref() == Some(a.0.as_str());
-        let b_mesh = preferred_mesh.as_deref() == Some(b.0.as_str());
-        match (a_mesh, b_mesh) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => a.1.total_cmp(&b.1),
-        }
-    });
-    hits
+        .map(|h| (h.host, h.rtt_ms))
+        .collect()
 }
 
 /// Probes direct 1-hop TCP edges from this machine to every configured device in parallel.
@@ -212,7 +558,7 @@ pub fn probe_local(cfg: &HopConfig, timeout: Duration) -> EdgeGraph {
         let dev = dev.clone();
         let cfg_clone = cfg.clone();
         handles.push(thread::spawn(move || {
-            let hits = probe_device_hosts(&cfg_clone, &dev, false, timeout);
+            let hits = probe_device_hosts_detailed(&cfg_clone, &dev, false, timeout);
             (alias, hits)
         }));
     }
@@ -220,13 +566,27 @@ pub fn probe_local(cfg: &HopConfig, timeout: Duration) -> EdgeGraph {
     let mut edges = Vec::new();
     for h in handles {
         if let Ok((alias, hits)) = h.join() {
-            // Preserve all reachable parallel transports per direct peer
-            for (host, rtt_ms) in hits {
+            // Preserve all reachable parallel transports and egress interfaces per direct peer
+            for hit in hits {
+                let raw_t = classify_host_transport_with_cfg(cfg, &hit.host);
+                let transport = match raw_t {
+                    "inner-wg" => "wg-hop",
+                    other => other,
+                }
+                .to_string();
+                let iface = hit.egress_binding.as_deref().unwrap_or("auto");
+                let edge_id = format!("{self_node}->{alias}:{transport}:{iface}:{}", hit.host);
+                let weight_ms = compute_edge_weight_ms(&transport, hit.rtt_ms);
                 edges.push(Edge {
                     from: self_node.clone(),
                     to: alias.clone(),
-                    host,
-                    rtt_ms,
+                    host: hit.host,
+                    rtt_ms: hit.rtt_ms,
+                    edge_id,
+                    transport,
+                    egress_binding: hit.egress_binding,
+                    observation_type: hit.observation_type,
+                    weight_ms: Some(weight_ms),
                 });
             }
         }
@@ -414,9 +774,17 @@ where
     // Track best (cost_tenths, hops) per (node, hops_used) when hop cap matters;
     // since hop cap <= 64 and all edge weights >= 0, dominating on (node) works when
     // hops <= cap_hops, and we also preserve pareto-best by hops if a shorter-hop path exists.
+    struct PrevStep {
+        node: String,
+        hops: usize,
+        host: String,
+        rtt_ms: f64,
+        egress_binding: Option<String>,
+    }
+
     let mut dist: BTreeMap<(String, usize), u64> = BTreeMap::new();
     let mut best_overall: BTreeMap<String, u64> = BTreeMap::new();
-    let mut prev: BTreeMap<(String, usize), (String, usize, String, f64)> = BTreeMap::new();
+    let mut prev: BTreeMap<(String, usize), PrevStep> = BTreeMap::new();
     let mut heap = BinaryHeap::new();
 
     dist.insert((src.to_string(), 0), 0);
@@ -438,21 +806,24 @@ where
             let mut steps = Vec::with_capacity(hops);
             let mut cur_node = node;
             let mut cur_hops = hops;
+            let mut raw_rtt_sum = 0.0;
             while cur_hops > 0 {
-                let (p_node, p_hops, host, rtt_ms) = prev.get(&(cur_node.clone(), cur_hops))?;
+                let p = prev.get(&(cur_node.clone(), cur_hops))?;
+                raw_rtt_sum += p.rtt_ms;
                 steps.push(RouteStep {
                     alias: cur_node,
-                    host: host.clone(),
-                    rtt_ms: *rtt_ms,
+                    host: p.host.clone(),
+                    rtt_ms: p.rtt_ms,
+                    egress_binding: p.egress_binding.clone(),
                 });
-                cur_node = p_node.clone();
-                cur_hops = *p_hops;
+                cur_node = p.node.clone();
+                cur_hops = p.hops;
             }
             steps.reverse();
             return Some(Route {
                 target: dst.to_string(),
                 steps,
-                total_rtt_ms: (cost_tenths as f64) / 10.0,
+                total_rtt_ms: (raw_rtt_sum * 10.0).round() / 10.0,
             });
         }
 
@@ -470,7 +841,11 @@ where
         };
         for e in edges {
             let next_hops = hops + 1;
-            let next_cost = cost_tenths.saturating_add(rtt_to_tenths(e.rtt_ms));
+            // Policy-weighted integer cost + 4ms per relay hop overhead
+            let hop_overhead_tenths: u64 = if hops >= 1 { 40 } else { 0 };
+            let next_cost = cost_tenths
+                .saturating_add(e.effective_weight_tenths())
+                .saturating_add(hop_overhead_tenths);
             // Prune strictly dominated states: if we already reached e.to with <= next_cost
             // in <= next_hops, this state cannot improve any valid path.
             if let Some(&any_best) = best_overall.get(&e.to)
@@ -490,7 +865,16 @@ where
                 if next_cost < *overall {
                     *overall = next_cost;
                 }
-                prev.insert(key, (node.clone(), hops, e.host.clone(), e.rtt_ms));
+                prev.insert(
+                    key,
+                    PrevStep {
+                        node: node.clone(),
+                        hops,
+                        host: e.host.clone(),
+                        rtt_ms: e.rtt_ms,
+                        egress_binding: e.egress_binding.clone(),
+                    },
+                );
                 heap.push(DijkstraState {
                     cost_tenths: next_cost,
                     hops: next_hops,

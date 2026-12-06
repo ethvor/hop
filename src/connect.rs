@@ -7,11 +7,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{Device, HopConfig, cache_dir, lookup, parse_cloudflare_host};
+use crate::config::{
+    Device, HopConfig, cache_dir, lookup, parse_cloudflare_host, validate_interface_name,
+};
 use crate::graph::{
-    Edge, Route, RouteStep, load_graph_cache, measure_tcp_rtt, probe_cloudflare_host,
-    probe_device_hosts, probe_fleet, probe_local, ranked_acyclic_routes,
-    ranked_acyclic_routes_filtered, save_graph_cache,
+    Edge, Route, RouteStep, load_graph_cache, measure_tcp_rtt, measure_tcp_rtt_bound,
+    probe_cloudflare_host, probe_device_hosts_detailed, probe_fleet, probe_local,
+    ranked_acyclic_routes, ranked_acyclic_routes_filtered, save_graph_cache,
 };
 use crate::ui::{Align, Style, Table, short_host, truncate};
 
@@ -336,15 +338,16 @@ pub fn select_route(cfg: &HopConfig, alias: &str, direct_only: bool) -> Result<R
     }
 
     let direct_route = if direct_mesh_err.is_none() {
-        let direct_hits = probe_device_hosts(cfg, dev, is_self, DIRECT_TIMEOUT);
-        direct_hits.first().map(|(host, rtt)| Route {
+        let direct_hits = probe_device_hosts_detailed(cfg, dev, is_self, DIRECT_TIMEOUT);
+        direct_hits.first().map(|hit| Route {
             target: alias.to_string(),
             steps: vec![RouteStep {
                 alias: alias.to_string(),
-                host: host.clone(),
-                rtt_ms: *rtt,
+                host: hit.host.clone(),
+                rtt_ms: hit.rtt_ms,
+                egress_binding: hit.egress_binding.clone(),
             }],
-            total_rtt_ms: *rtt,
+            total_rtt_ms: hit.rtt_ms,
         })
     } else {
         None
@@ -485,7 +488,14 @@ fn verify_multihop_route(cfg: &HopConfig, route: &Route) -> bool {
         if probe_cloudflare_host(cf_host, Duration::from_millis(1800)).is_none() {
             return false;
         }
-    } else if measure_tcp_rtt(&first.host, port, Duration::from_millis(700)).is_none() {
+    } else if measure_tcp_rtt_bound(
+        &first.host,
+        port,
+        first.egress_binding.as_deref(),
+        Duration::from_millis(700),
+    )
+    .is_none()
+    {
         return false;
     }
     let Ok(mut cmd) = build_ssh_command(cfg, route, false, true) else {
@@ -515,8 +525,9 @@ fn race_live_two_hop(
         let t_dev = target_dev.clone();
 
         handles.push(thread::spawn(move || {
-            let r_hits = probe_device_hosts(&cfg_clone, &relay_dev, false, Duration::from_millis(700));
-            let (r_host, r_rtt) = r_hits.first()?.clone();
+            let r_hits =
+                probe_device_hosts_detailed(&cfg_clone, &relay_dev, false, Duration::from_millis(700));
+            let r_hit = r_hits.first()?.clone();
             let target_hosts = t_dev.effective_hosts(&cfg_clone, false);
             for t_host in &target_hosts {
                 let start = Instant::now();
@@ -525,16 +536,18 @@ fn race_live_two_hop(
                     steps: vec![
                         RouteStep {
                             alias: r_alias.clone(),
-                            host: r_host.clone(),
-                            rtt_ms: r_rtt,
+                            host: r_hit.host.clone(),
+                            rtt_ms: r_hit.rtt_ms,
+                            egress_binding: r_hit.egress_binding.clone(),
                         },
                         RouteStep {
                             alias: t_alias.clone(),
                             host: t_host.clone(),
                             rtt_ms: 0.0,
+                            egress_binding: t_dev.bind_interface.clone(),
                         },
                     ],
-                    total_rtt_ms: r_rtt,
+                    total_rtt_ms: r_hit.rtt_ms,
                 };
                 if verify_multihop_route(&cfg_clone, &cand) {
                     let elapsed = (start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
@@ -731,6 +744,7 @@ fn is_windows_drive_path(spec: &str) -> bool {
 
 /// Builds a single relay hop SSH ProxyCommand that opens either `-W %h:%p` (plain TCP)
 /// or runs `cloudflared access ssh --hostname <cf_host>` on the relay (for downstream `cf://` legs).
+#[cfg(not(unix))]
 fn build_relay_hop_command(
     cfg: &HopConfig,
     step: &RouteStep,
@@ -805,8 +819,10 @@ fn build_relay_hop_command(
         .join(" "))
 }
 
-/// Builds the complete `ProxyCommand` for `route`, preserving every hop even when intermediate
-/// or destination hops use `cf://` tunnels.
+/// Builds the complete `ProxyCommand` for `route`.
+/// For 1-hop `cf://`, runs `cloudflared` directly.
+/// For 2..=64 hops on Unix, uses the linear `hop proxy-chain --hop ...` executor so quoting
+/// depth stays constant (O(k) bytes, never exponential) even at 25+ hops.
 fn build_proxy_command_chain(cfg: &HopConfig, route: &Route, batch: bool) -> Result<Option<String>> {
     if route.steps.is_empty() {
         return Ok(None);
@@ -824,16 +840,35 @@ fn build_proxy_command_chain(cfg: &HopConfig, route: &Route, batch: bool) -> Res
         return Ok(None);
     }
 
-    let mut prev_proxy: Option<String> = None;
-    for idx in 0..route.steps.len() - 1 {
-        let step = &route.steps[idx];
-        let next_step = &route.steps[idx + 1];
-        let downstream_cf = parse_cloudflare_host(&next_step.host);
-        let cmd = build_relay_hop_command(cfg, step, prev_proxy.as_deref(), batch, downstream_cf)?;
-        prev_proxy = Some(cmd);
+    #[cfg(unix)]
+    {
+        let hop_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hop"));
+        let mut parts = vec![sh_quote(&hop_bin.display().to_string()), "proxy-chain".to_string()];
+        if batch {
+            parts.push("--batch".to_string());
+        }
+        for step in &route.steps {
+            let spec = crate::carrier::format_hop_spec(step)?;
+            parts.push("--hop".to_string());
+            parts.push(sh_quote(&spec));
+        }
+        let _ = cfg;
+        Ok(Some(parts.join(" ")))
     }
 
-    Ok(prev_proxy)
+    #[cfg(not(unix))]
+    {
+        let mut prev_proxy: Option<String> = None;
+        for idx in 0..route.steps.len() - 1 {
+            let step = &route.steps[idx];
+            let next_step = &route.steps[idx + 1];
+            let downstream_cf = parse_cloudflare_host(&next_step.host);
+            let cmd =
+                build_relay_hop_command(cfg, step, prev_proxy.as_deref(), batch, downstream_cf)?;
+            prev_proxy = Some(cmd);
+        }
+        Ok(prev_proxy)
+    }
 }
 
 pub fn cmd_cp(cfg: &HopConfig, src: &str, dst: &str, direct_only: bool) -> Result<()> {
@@ -975,29 +1010,56 @@ pub(crate) fn build_ssh_command_with_flags(
     let is_inner = target_dev.is_inner(final_step.alias == cfg.self_label());
 
     let mut cmd = Command::new("ssh");
-    if multiplex {
+    // Route-bound ControlMaster: only multiplex 1-hop direct connections, hashing the exact
+    // policy tag, target host, and egress interface so a cached socket can never reuse a stale route.
+    if multiplex && route.hop_count() == 1 {
         let ctrl_dir: PathBuf = cache_dir()?.join("c");
         let _ = std::fs::create_dir_all(&ctrl_dir);
         let policy_tag = cfg.security.control_policy_tag(target_dev, is_inner);
+        let bind_iface = final_step
+            .egress_binding
+            .as_deref()
+            .or(target_dev.bind_interface.as_deref())
+            .unwrap_or("auto");
+        let route_key = format!("{policy_tag}|{}|{bind_iface}", final_step.host);
+        let digest = crate::vault_crypto::sha256_bytes(route_key.as_bytes());
+        let route_tag = crate::vault_crypto::hex_encode(&digest[..8]);
         cmd.args([
             "-o",
             "ControlMaster=auto",
             "-o",
             &format!(
                 "ControlPath={}",
-                ctrl_dir.join(format!("{policy_tag}-%C")).display()
+                ctrl_dir.join(format!("{route_tag}-%C")).display()
             ),
             "-o",
             "ControlPersist=10m",
         ]);
     }
+    if route.hop_count() == 1
+        && let Some(iface) = final_step
+            .egress_binding
+            .as_deref()
+            .or(target_dev.bind_interface.as_deref())
+    {
+        let clean = validate_interface_name(iface)?;
+        cmd.args(["-o", &format!("BindInterface={clean}")]);
+    }
+    let outer_timeout = ((if batch { 4usize } else { 8usize })
+        + route.hop_count().saturating_sub(1) * 2)
+    .min(60);
     if batch {
-        cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]);
+        cmd.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            &format!("ConnectTimeout={outer_timeout}"),
+        ]);
         // Prevent OpenSSH ProxyCommand child processes from opening /dev/tty for passwords
         cmd.env("SSH_ASKPASS", "/usr/bin/false")
             .env("SSH_ASKPASS_REQUIRE", "force");
     } else {
-        cmd.args(["-o", "ConnectTimeout=8"]);
+        cmd.args(["-o", &format!("ConnectTimeout={outer_timeout}")]);
     }
     let sec_args = cfg.security.ssh_security_args(target_dev, is_inner)?;
     cmd.args(&sec_args);

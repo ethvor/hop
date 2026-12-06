@@ -577,12 +577,105 @@ pub fn resolve_secret(env_name: Option<&str>, file_path: Option<&str>) -> Option
     None
 }
 
+/// Enrolled blind UDP carrier handle on a relay/ingress node.
+/// Maps an opaque handle string to upstream WireGuard/Rosenpass UDP targets.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CarrierHandleConfig {
+    /// Upstream WireGuard UDP socket address (`host:port`, e.g. `192.168.1.125:51822` or `127.0.0.1:51822`)
+    pub wg_target: String,
+    /// Optional upstream Rosenpass UDP socket address (`host:port`, e.g. `192.168.1.125:51823`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rosenpass_target: Option<String>,
+    /// Optional outbound bind interface when forwarding upstream UDP datagrams
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_interface: Option<String>,
+    /// Optional description (non-secret)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Optional multigraph link-state daemon and topology dashboard settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutingConfig {
+    /// Local network interfaces to probe as parallel egress edges (e.g. `["en7", "en0"]`)
+    #[serde(default)]
+    pub egress_interfaces: Vec<String>,
+    /// Local probe interval in seconds for `hop routed` (default: 15)
+    #[serde(default = "default_routing_probe_secs")]
+    pub probe_interval_secs: u64,
+    /// LSA expiry TTL in seconds (clamped 30..=300, default: 180)
+    #[serde(default = "default_routing_lsa_ttl_secs")]
+    pub lsa_ttl_secs: u64,
+    /// Local HTTP dashboard/SSE bind address (default: `127.0.0.1`)
+    #[serde(default = "default_routing_http_bind")]
+    pub http_bind: String,
+    /// Local HTTP dashboard/SSE port (default: 7781)
+    #[serde(default = "default_routing_http_port")]
+    pub http_port: u16,
+    /// Preferred always-on peers for outbound bidirectional control sessions
+    #[serde(default)]
+    pub control_peers: Vec<String>,
+    /// 32-byte hex fleet identifier binding signed LSAs to this fleet
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_id: Option<String>,
+    /// Active ML-DSA-65 signing key epoch for this node (monotonic, default: 1)
+    #[serde(default = "default_lsa_key_epoch")]
+    pub lsa_key_epoch: u64,
+}
+
+fn default_routing_probe_secs() -> u64 {
+    15
+}
+fn default_routing_lsa_ttl_secs() -> u64 {
+    180
+}
+fn default_routing_http_bind() -> String {
+    "127.0.0.1".to_string()
+}
+fn default_routing_http_port() -> u16 {
+    7781
+}
+fn default_lsa_key_epoch() -> u64 {
+    1
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            egress_interfaces: Vec::new(),
+            probe_interval_secs: default_routing_probe_secs(),
+            lsa_ttl_secs: default_routing_lsa_ttl_secs(),
+            http_bind: default_routing_http_bind(),
+            http_port: default_routing_http_port(),
+            control_peers: Vec::new(),
+            fleet_id: None,
+            lsa_key_epoch: default_lsa_key_epoch(),
+        }
+    }
+}
+
+/// Validates a local OS network interface name (1..=15 chars, `[A-Za-z0-9_.:-]`).
+pub fn validate_interface_name(raw: &str) -> Result<&str> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.len() > 15
+        || s == "."
+        || s == ".."
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+    {
+        bail!("invalid interface name '{raw}'");
+    }
+    Ok(s)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HopConfig {
     /// Optional name for this local machine (e.g. "laptop")
     #[serde(default)]
     pub self_name: Option<String>,
-    /// Maximum acyclic hop count (default 3)
+    /// Maximum acyclic hop count (default 16, up to 64)
     #[serde(default = "default_max_hops")]
     pub max_hops: usize,
     /// Optional external CLI commands emitting JSON server arrays (e.g. `["kern servers --all --json"]`)
@@ -606,6 +699,12 @@ pub struct HopConfig {
     /// Formal hopnet exposure and sync configuration
     #[serde(default)]
     pub hopnet: HopnetConfig,
+    /// Multigraph link-state routing and topology dashboard configuration
+    #[serde(default)]
+    pub routing: RoutingConfig,
+    /// Enrolled opaque handles served by `hop carrier serve --handle <id>` on this node
+    #[serde(default)]
+    pub carrier_handles: BTreeMap<String, CarrierHandleConfig>,
     #[serde(default)]
     pub devices: BTreeMap<String, Device>,
 }
@@ -906,6 +1005,18 @@ pub struct Device {
     /// Optional dedicated SSH private key path used specifically for vault RPC calls (e.g. forced-command key on a leaf).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_ssh_key: Option<String>,
+    /// Optional explicit OS interface binding for probes and SSH dials to this device (e.g. `en0`, `eth0`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_interface: Option<String>,
+    /// Optional list of parallel local egress interfaces to probe toward this device (e.g. `["en7", "en0"]`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interfaces: Vec<String>,
+    /// Optional pinned ML-DSA-65 public key (base64) for verifying link-state records from this device
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsa_pubkey: Option<String>,
+    /// Minimum accepted ML-DSA-65 key epoch for this device (bumped on rotation / quarantine recovery)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsa_key_epoch: Option<u64>,
     #[serde(default)]
     pub description: Option<String>,
 }
