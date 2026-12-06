@@ -5,8 +5,10 @@ mod config;
 mod connect;
 mod graph;
 mod hopnet;
+mod lsa;
 mod mesh;
 mod mesh_daemon;
+mod routed;
 mod serve;
 mod ui;
 mod vault;
@@ -125,6 +127,20 @@ enum Commands {
     Wake { device: String },
     /// Run a configured dual-boot/power target (e.g. `hop boot <device> <target>`)
     Boot { device: String, target: String },
+    /// Inspect or stream the live weighted multigraph topology (hop.topology/v2)
+    Graph {
+        /// Stream live SSE updates as NDJSON from the local `hop routed` daemon
+        #[arg(long)]
+        watch: bool,
+        /// Emit the allowlist-built redacted projection (safe for public/cloud dashboards)
+        #[arg(long)]
+        redacted: bool,
+    },
+    /// Unprivileged multigraph link-state routing daemon (ML-DSA-65 LSDB + live SSE dashboard)
+    Routed {
+        #[command(subcommand)]
+        action: RoutedAction,
+    },
     /// Blind UDP datagram carrier for inner WireGuard + Rosenpass over outer relays
     Carrier {
         #[command(subcommand)]
@@ -491,6 +507,29 @@ enum ServeAction {
 }
 
 #[derive(Subcommand)]
+enum RoutedAction {
+    /// Run the link-state routing daemon and local SSE topology dashboard in the foreground
+    Run,
+    /// Generate or print this node's ML-DSA-65 LSA signing public key for devices.toml
+    Keygen {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Install and start the unprivileged `hop routed` user service (LaunchAgent / systemd)
+    Install,
+    /// Stop and remove the `hop routed` user service
+    Uninstall,
+    /// Show whether `hop routed` is installed and serving live topology
+    Status,
+    /// Internal bidirectional LSA sync endpoint invoked over PQ-SSH
+    #[command(hide = true)]
+    PeerSync {
+        #[arg(long, default_value = "inner")]
+        scope: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum CarrierAction {
     /// Serve an enrolled opaque carrier handle on a relay/ingress node (reads [carrier_handles])
     Serve {
@@ -702,6 +741,17 @@ fn main() -> Result<()> {
         },
         Commands::Wake { device } => connect::cmd_wake(&cfg, &device)?,
         Commands::Boot { device, target } => connect::cmd_boot(&cfg, &device, &target)?,
+        Commands::Graph { watch, redacted } => {
+            routed::cmd_graph(&cfg, cli.json, watch, redacted)?
+        }
+        Commands::Routed { action } => match action {
+            RoutedAction::Run => routed::cmd_routed_run(&cfg)?,
+            RoutedAction::Keygen { force } => routed::cmd_routed_keygen(force, cli.json)?,
+            RoutedAction::Install => routed::cmd_routed_service(&cfg, "install")?,
+            RoutedAction::Uninstall => routed::cmd_routed_service(&cfg, "uninstall")?,
+            RoutedAction::Status => routed::cmd_routed_service(&cfg, "status")?,
+            RoutedAction::PeerSync { scope } => routed::cmd_routed_peer_sync(&cfg, &scope)?,
+        },
         Commands::Carrier { action } => match action {
             CarrierAction::Serve { handle } => carrier::cmd_carrier_serve(&cfg, &handle)?,
             CarrierAction::Dial {

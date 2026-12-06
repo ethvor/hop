@@ -1535,6 +1535,22 @@ pub fn cmd_doctor(cfg: &HopConfig, as_json: bool) -> Result<()> {
 
     let mut findings: Vec<DoctorFinding> = Vec::new();
 
+    if let Ok(lsdb) = crate::lsa::Lsdb::load() {
+        for q_origin in lsdb.quarantined_origins(cfg) {
+            findings.push(DoctorFinding {
+                severity: "CRITICAL".into(),
+                code: "HOP-LSA-QUARANTINED".into(),
+                target: q_origin.clone(),
+                message: format!(
+                    "origin '{q_origin}' is quarantined due to ML-DSA-65 LSA equivocation"
+                ),
+                remediation: format!(
+                    "Rotate '{q_origin}' ML-DSA-65 key (`hop routed keygen --force`) and bump `lsa_key_epoch` in devices.toml"
+                ),
+            });
+        }
+    }
+
     match cfg.security.kex_algorithms_for(None) {
         Ok(None) => findings.push(DoctorFinding {
             severity: "HIGH".into(),
