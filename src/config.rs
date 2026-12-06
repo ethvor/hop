@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_MAX_HOPS: usize = 3;
+pub const DEFAULT_MAX_HOPS: usize = 16;
 pub const DEFAULT_WATCH_POLL_SECS: u64 = 5;
 pub const DEFAULT_PUSH_INTERVAL_SECS: u64 = 15;
 pub const DEFAULT_SNAPSHOT_INTERVAL_SECS: u64 = 120;
@@ -47,20 +47,28 @@ fn local_ssh_supported_kex() -> &'static BTreeSet<String> {
     })
 }
 
-pub(crate) fn local_ssh_supports_mldsa44() -> bool {
-    static CACHE: OnceLock<bool> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        std::process::Command::new("ssh")
+pub(crate) fn local_ssh_mldsa44_algorithms() -> &'static [String] {
+    static CACHE: OnceLock<Vec<String>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut algos = Vec::new();
+        if let Ok(out) = std::process::Command::new("ssh")
             .args(["-Q", "key"])
             .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .is_some_and(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .any(|l| l.trim() == "ssh-mldsa44-ed25519@openssh.com")
-            })
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let t = line.trim();
+                if t == "ssh-mldsa44-ed25519" || t == "ssh-mldsa44-ed25519@openssh.com" {
+                    algos.push(t.to_string());
+                }
+            }
+        }
+        algos
     })
+}
+
+pub(crate) fn local_ssh_supports_mldsa44() -> bool {
+    !local_ssh_mldsa44_algorithms().is_empty()
 }
 
 /// Validates a wg-quick interface name (1..=15 chars, `[A-Za-z0-9_=+.-]`, no path traversal).
@@ -307,11 +315,13 @@ impl SecurityConfig {
             args.push("-o".to_string());
             args.push(format!("KexAlgorithms={kex}"));
         }
-        if local_ssh_supports_mldsa44() {
+        let mldsa = local_ssh_mldsa44_algorithms();
+        if !mldsa.is_empty() {
+            let joined = mldsa.join(",");
             args.push("-o".to_string());
-            args.push("PubkeyAcceptedAlgorithms=+ssh-mldsa44-ed25519@openssh.com".to_string());
+            args.push(format!("PubkeyAcceptedAlgorithms=+{joined}"));
             args.push("-o".to_string());
-            args.push("HostKeyAlgorithms=+ssh-mldsa44-ed25519@openssh.com".to_string());
+            args.push(format!("HostKeyAlgorithms=+{joined}"));
         }
         args.push("-o".to_string());
         args.push(if self.strict_host_keys {
@@ -606,7 +616,7 @@ fn default_max_hops() -> usize {
 
 impl HopConfig {
     pub fn effective_max_hops(&self) -> usize {
-        self.max_hops.clamp(1, 4)
+        self.max_hops.clamp(1, 64)
     }
 
     pub fn self_label(&self) -> String {

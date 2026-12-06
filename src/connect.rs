@@ -9,8 +9,9 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{Device, HopConfig, cache_dir, lookup, parse_cloudflare_host};
 use crate::graph::{
-    Route, RouteStep, load_graph_cache, measure_tcp_rtt, probe_cloudflare_host, probe_device_hosts,
-    probe_fleet, probe_local, ranked_acyclic_routes, save_graph_cache,
+    Edge, Route, RouteStep, load_graph_cache, measure_tcp_rtt, probe_cloudflare_host,
+    probe_device_hosts, probe_fleet, probe_local, ranked_acyclic_routes,
+    ranked_acyclic_routes_filtered, save_graph_cache,
 };
 use crate::ui::{Align, Style, Table, short_host, truncate};
 
@@ -349,11 +350,11 @@ pub fn select_route(cfg: &HopConfig, alias: &str, direct_only: bool) -> Result<R
         None
     };
 
-    if strict_inner {
-        if let Some(d) = direct_route {
-            return Ok(d);
-        }
-        if direct_only {
+    if direct_only {
+        if strict_inner {
+            if let Some(d) = direct_route {
+                return Ok(d);
+            }
             if let Some(err) = direct_mesh_err {
                 return Err(err);
             }
@@ -362,9 +363,6 @@ pub fn select_route(cfg: &HopConfig, alias: &str, direct_only: bool) -> Result<R
                 effective_hosts.join(", ")
             );
         }
-    }
-
-    if direct_only {
         return direct_route.with_context(|| {
             format!(
                 "all direct hosts unreachable for '{alias}': {}",
@@ -373,16 +371,45 @@ pub fn select_route(cfg: &HopConfig, alias: &str, direct_only: bool) -> Result<R
         });
     }
 
-    // Check cached multi-hop routes (2-hop & 3-hop) if faster than direct OR if direct failed
+    // Check cached multigraph routes (2..=max_hops) if faster than direct OR if direct failed.
+    // Filter edges by local security policy BEFORE Dijkstra selects parallel edges so a disallowed
+    // faster transport never masks a valid mesh/inner parallel edge.
     let max_hops = cfg.effective_max_hops();
     if let Some(cache) = load_graph_cache() {
-        let candidates = ranked_acyclic_routes(&cache, &cache.self_node, alias, max_hops);
+        let self_lbl = cfg.self_label();
+        let allowed_relays = cfg.relay_aliases_for(alias);
+        let edge_permitted = |e: &Edge| -> bool {
+            let Some(dst_dev) = cfg.devices.get(&e.to) else {
+                return false;
+            };
+            if e.to != alias {
+                if strict_inner {
+                    if !allowed_relays.iter().any(|r| r == &e.to) {
+                        return false;
+                    }
+                } else if !dst_dev.relay.unwrap_or(false)
+                    && !allowed_relays.iter().any(|r| r == &e.to)
+                {
+                    return false;
+                }
+            }
+            let allowed_hosts = dst_dev.effective_hosts(cfg, e.to == self_lbl);
+            allowed_hosts.iter().any(|h| h == &e.host)
+        };
+        let candidates = ranked_acyclic_routes_filtered(
+            &cache,
+            &cache.self_node,
+            alias,
+            max_hops,
+            4,
+            edge_permitted,
+        );
         let multihop: Vec<Route> = candidates
             .into_iter()
             .filter(|r| r.hop_count() >= 2 && route_is_permitted(cfg, alias, r))
             .collect();
 
-        for cand in multihop.into_iter().take(2) {
+        for cand in multihop.into_iter().take(3) {
             if strict_inner
                 && let Some(first) = cand.steps.first()
                 && crate::mesh::verify_inner_mesh_active(cfg, &first.alias).is_err()
@@ -392,8 +419,17 @@ pub fn select_route(cfg: &HopConfig, alias: &str, direct_only: bool) -> Result<R
             let worth_trying = match &direct_route {
                 None => true,
                 Some(d) => {
-                    // Never downgrade an active inner WireGuard mesh route to an outer multi-hop relay
-                    if is_inner && dev.clean_mesh_ip() == Some(d.steps[0].host.as_str()) {
+                    // For inner targets on an active direct mesh route, allow a faster multi-hop
+                    // route ONLY if every hop stays strictly inside the inner mesh.
+                    let direct_is_mesh =
+                        is_inner && dev.clean_mesh_ip() == Some(d.steps[0].host.as_str());
+                    let cand_is_all_inner_mesh = cand.steps.iter().all(|s| {
+                        cfg.devices.get(&s.alias).is_some_and(|sd| {
+                            sd.is_inner(s.alias == self_lbl)
+                                && sd.clean_mesh_ip() == Some(s.host.as_str())
+                        })
+                    });
+                    if direct_is_mesh && !cand_is_all_inner_mesh {
                         false
                     } else {
                         cand.total_rtt_ms + MULTIHOP_SPEEDUP_MARGIN_MS < d.total_rtt_ms
@@ -693,38 +729,44 @@ fn is_windows_drive_path(spec: &str) -> bool {
         && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
-/// Builds a nested OpenSSH `ProxyCommand` chain for multi-hop routes so EVERY intermediate relay
-/// enforces its own `[security]` KEX, strict host-key, ForwardAgent=no, IdentitiesOnly, port, and key.
-fn build_proxy_command_chain(cfg: &HopConfig, route: &Route, batch: bool) -> Result<Option<String>> {
-    if route.steps.len() <= 1 {
-        return Ok(None);
-    }
+/// Builds a single relay hop SSH ProxyCommand that opens either `-W %h:%p` (plain TCP)
+/// or runs `cloudflared access ssh --hostname <cf_host>` on the relay (for downstream `cf://` legs).
+fn build_relay_hop_command(
+    cfg: &HopConfig,
+    step: &RouteStep,
+    prev_proxy: Option<&str>,
+    batch: bool,
+    downstream_cf_host: Option<&str>,
+) -> Result<String> {
     let self_lbl = cfg.self_label();
-    let mut prev_proxy: Option<String> = None;
-
-    for step in &route.steps[..route.steps.len() - 1] {
-        let dev = lookup(cfg, &step.alias)?;
-        let is_inner = dev.is_inner(step.alias == self_lbl);
-        let mut args = vec!["ssh".to_string()];
-        args.extend(cfg.security.ssh_security_args(dev, is_inner)?);
-        if batch {
+    let dev = lookup(cfg, &step.alias)?;
+    let is_inner = dev.is_inner(step.alias == self_lbl);
+    let mut args = vec!["ssh".to_string()];
+    args.extend(cfg.security.ssh_security_args(dev, is_inner)?);
+    if batch {
+        args.push("-o".to_string());
+        args.push("BatchMode=yes".to_string());
+        args.push("-o".to_string());
+        args.push("ConnectTimeout=4".to_string());
+    } else {
+        args.push("-o".to_string());
+        args.push("ConnectTimeout=8".to_string());
+    }
+    if let Some(p) = dev.port {
+        args.push("-p".to_string());
+        args.push(p.to_string());
+    }
+    if let Some(key) = dev.expanded_identity_file() {
+        args.push("-i".to_string());
+        args.push(key);
+    }
+    let effective_host = if let Some(cf_host) = parse_cloudflare_host(&step.host) {
+        if let Some(prev) = prev_proxy {
+            // Hop k > 0 uses cf://: prev_proxy ALREADY ends by invoking remote cloudflared on hop k-1.
             args.push("-o".to_string());
-            args.push("BatchMode=yes".to_string());
-            args.push("-o".to_string());
-            args.push("ConnectTimeout=4".to_string());
+            args.push(format!("ProxyCommand={prev}"));
         } else {
-            args.push("-o".to_string());
-            args.push("ConnectTimeout=8".to_string());
-        }
-        if let Some(p) = dev.port {
-            args.push("-p".to_string());
-            args.push(p.to_string());
-        }
-        if let Some(key) = dev.expanded_identity_file() {
-            args.push("-i".to_string());
-            args.push(key);
-        }
-        let effective_host = if let Some(cf_host) = parse_cloudflare_host(&step.host) {
+            // Hop 0 uses cf://: invoke local cloudflared directly.
             let cf_bin = find_cloudflared_bin()
                 .context("cloudflared binary required for cf:// relay host")?;
             args.push("-o".to_string());
@@ -733,24 +775,62 @@ fn build_proxy_command_chain(cfg: &HopConfig, route: &Route, batch: bool) -> Res
                 sh_quote(&cf_bin),
                 sh_quote(cf_host)
             ));
-            cf_host.to_string()
-        } else {
-            if let Some(prev) = &prev_proxy {
-                args.push("-o".to_string());
-                args.push(format!("ProxyCommand={prev}"));
-            }
-            step.host.clone()
-        };
+        }
+        cf_host.to_string()
+    } else {
+        if let Some(prev) = prev_proxy {
+            args.push("-o".to_string());
+            args.push(format!("ProxyCommand={prev}"));
+        }
+        step.host.clone()
+    };
+
+    if let Some(next_cf) = downstream_cf_host {
+        // Connect to next hop's cf:// hostname from THIS relay rather than dropping the relay chain
+        args.push(dev.target_spec(&effective_host));
+        args.push(format!(
+            "cloudflared access ssh --hostname {}",
+            sh_quote(next_cf)
+        ));
+    } else {
         args.push("-W".to_string());
         args.push("%h:%p".to_string());
         args.push(dev.target_spec(&effective_host));
+    }
 
-        prev_proxy = Some(
-            args.iter()
-                .map(|a| sh_quote(a))
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
+    Ok(args
+        .iter()
+        .map(|a| sh_quote(a))
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+/// Builds the complete `ProxyCommand` for `route`, preserving every hop even when intermediate
+/// or destination hops use `cf://` tunnels.
+fn build_proxy_command_chain(cfg: &HopConfig, route: &Route, batch: bool) -> Result<Option<String>> {
+    if route.steps.is_empty() {
+        return Ok(None);
+    }
+    if route.steps.len() == 1 {
+        if let Some(cf_host) = parse_cloudflare_host(&route.steps[0].host) {
+            let cf_bin = find_cloudflared_bin()
+                .context("cloudflared binary required for cf:// host but not found in PATH")?;
+            return Ok(Some(format!(
+                "{} access ssh --hostname {}",
+                sh_quote(&cf_bin),
+                sh_quote(cf_host)
+            )));
+        }
+        return Ok(None);
+    }
+
+    let mut prev_proxy: Option<String> = None;
+    for idx in 0..route.steps.len() - 1 {
+        let step = &route.steps[idx];
+        let next_step = &route.steps[idx + 1];
+        let downstream_cf = parse_cloudflare_host(&next_step.host);
+        let cmd = build_relay_hop_command(cfg, step, prev_proxy.as_deref(), batch, downstream_cf)?;
+        prev_proxy = Some(cmd);
     }
 
     Ok(prev_proxy)
@@ -792,23 +872,13 @@ pub fn cmd_cp(cfg: &HopConfig, src: &str, dst: &str, direct_only: bool) -> Resul
                 ssh_parts.push("-i".to_string());
                 ssh_parts.push(key);
             }
-            let effective_host = if let Some(cf_host) = parse_cloudflare_host(&final_step.host) {
-                let cf_bin = find_cloudflared_bin()
-                    .context("cloudflared binary required for cf:// host but not found in PATH")?;
+            let effective_host = parse_cloudflare_host(&final_step.host)
+                .unwrap_or(&final_step.host)
+                .to_string();
+            if let Some(proxy_cmd) = build_proxy_command_chain(cfg, &route, batch)? {
                 ssh_parts.push("-o".to_string());
-                ssh_parts.push(format!(
-                    "ProxyCommand={} access ssh --hostname {}",
-                    sh_quote(&cf_bin),
-                    sh_quote(cf_host)
-                ));
-                cf_host.to_string()
-            } else {
-                if let Some(proxy_cmd) = build_proxy_command_chain(cfg, &route, batch)? {
-                    ssh_parts.push("-o".to_string());
-                    ssh_parts.push(format!("ProxyCommand={proxy_cmd}"));
-                }
-                final_step.host.clone()
-            };
+                ssh_parts.push(format!("ProxyCommand={proxy_cmd}"));
+            }
             ssh_transport = Some(
                 ssh_parts
                     .iter()
@@ -937,18 +1007,7 @@ pub(crate) fn build_ssh_command_with_flags(
         "-o",
         "ServerAliveCountMax=3",
     ]);
-    if let Some(cf_host) = cf_target {
-        let cf_bin = find_cloudflared_bin()
-            .context("cloudflared binary required for cf:// host but not found in PATH")?;
-        cmd.args([
-            "-o",
-            &format!(
-                "ProxyCommand={} access ssh --hostname {}",
-                sh_quote(&cf_bin),
-                sh_quote(cf_host)
-            ),
-        ]);
-    } else if let Some(proxy_cmd) = build_proxy_command_chain(cfg, route, batch)? {
+    if let Some(proxy_cmd) = build_proxy_command_chain(cfg, route, batch)? {
         cmd.args(["-o", &format!("ProxyCommand={proxy_cmd}")]);
     }
     if let Some(p) = target_dev.port {

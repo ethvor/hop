@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
@@ -219,8 +220,8 @@ pub fn probe_local(cfg: &HopConfig, timeout: Duration) -> EdgeGraph {
     let mut edges = Vec::new();
     for h in handles {
         if let Ok((alias, hits)) = h.join() {
-            // Keep the fastest reachable host per direct peer, plus up to 1 alternate for visibility
-            for (host, rtt_ms) in hits.into_iter().take(2) {
+            // Preserve all reachable parallel transports per direct peer
+            for (host, rtt_ms) in hits {
                 edges.push(Edge {
                     from: self_node.clone(),
                     to: alias.clone(),
@@ -278,13 +279,29 @@ pub fn probe_fleet(cfg: &HopConfig, timeout: Duration) -> EdgeGraph {
     for (alias, host, dev, is_inner) in relay_targets {
         let sec = cfg.security.clone();
         handles.push(thread::spawn(move || {
-            let target = dev.target_spec(&host);
             let Ok(sec_args) = sec.ssh_security_args(&dev, is_inner) else {
                 return Vec::new();
             };
             let mut cmd = Command::new("ssh");
             cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]);
             cmd.args(sec_args);
+            let effective_host = if let Some(cf_host) = parse_cloudflare_host(&host) {
+                let Some(cf_bin) = crate::connect::find_cloudflared_bin() else {
+                    return Vec::new();
+                };
+                cmd.args([
+                    "-o",
+                    &format!(
+                        "ProxyCommand='{}' access ssh --hostname '{}'",
+                        cf_bin.replace('\'', "'\\''"),
+                        cf_host.replace('\'', "'\\''")
+                    ),
+                ]);
+                cf_host.to_string()
+            } else {
+                host.clone()
+            };
+            let target = dev.target_spec(&effective_host);
             if let Some(p) = dev.port {
                 cmd.args(["-p", &p.to_string()]);
             }
@@ -299,7 +316,7 @@ pub fn probe_fleet(cfg: &HopConfig, timeout: Duration) -> EdgeGraph {
             if !out.status.success() {
                 return Vec::new();
             }
-            let Ok(peer_graph) = serde_json::from_slice::<EdgeGraph>(&out.stdout) else {
+            let Some(peer_graph) = parse_probe_json_graph(&out.stdout) else {
                 return Vec::new();
             };
             peer_graph
@@ -323,103 +340,238 @@ pub fn probe_fleet(cfg: &HopConfig, timeout: Duration) -> EdgeGraph {
     graph
 }
 
-/// Finds all strictly acyclic routes from `src` to `dst` with `1..=max_hops` hops,
-/// sorted ascending by total cumulative RTT. Picks 2-hop or 3-hop over 1-hop whenever
-/// the multi-hop cumulative RTT is strictly faster.
+#[derive(Deserialize)]
+struct ProbeJsonEnvelope {
+    graph: EdgeGraph,
+}
+
+/// Parses either `{ "graph": EdgeGraph, ... }` (current `hop probe --local --json`)
+/// or a bare `EdgeGraph` for backwards compatibility with older peers.
+fn parse_probe_json_graph(raw: &[u8]) -> Option<EdgeGraph> {
+    if let Ok(env) = serde_json::from_slice::<ProbeJsonEnvelope>(raw) {
+        return Some(env.graph);
+    }
+    serde_json::from_slice::<EdgeGraph>(raw).ok()
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct DijkstraState {
+    /// Cost in tenths of a millisecond (integer key for exact BinaryHeap ordering)
+    cost_tenths: u64,
+    hops: usize,
+    node: String,
+}
+
+impl Ord for DijkstraState {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse for min-heap: lower cost first, then fewer hops, then lexicographical
+        other
+            .cost_tenths
+            .cmp(&self.cost_tenths)
+            .then_with(|| other.hops.cmp(&self.hops))
+            .then_with(|| other.node.cmp(&self.node))
+    }
+}
+
+impl PartialOrd for DijkstraState {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn rtt_to_tenths(rtt_ms: f64) -> u64 {
+    if !rtt_ms.is_finite() || rtt_ms < 0.0 {
+        return u64::MAX / 4;
+    }
+    (rtt_ms * 10.0).round().clamp(0.0, (u64::MAX / 4) as f64) as u64
+}
+
+/// Binary-heap Dijkstra over the full directed multigraph without collapsing parallel edges.
+/// Filters edges using `allow_edge` BEFORE edge selection and respects `max_hops` (1..=64).
+pub fn dijkstra_route_filtered<F>(
+    graph: &EdgeGraph,
+    src: &str,
+    dst: &str,
+    max_hops: usize,
+    excluded: &BTreeSet<(String, String, String)>,
+    allow_edge: F,
+) -> Option<Route>
+where
+    F: Fn(&Edge) -> bool,
+{
+    let cap_hops = max_hops.clamp(1, 64);
+    let mut adj: BTreeMap<&str, Vec<&Edge>> = BTreeMap::new();
+    for e in &graph.edges {
+        if !allow_edge(e) {
+            continue;
+        }
+        if excluded.contains(&(e.from.clone(), e.to.clone(), e.host.clone())) {
+            continue;
+        }
+        adj.entry(e.from.as_str()).or_default().push(e);
+    }
+
+    // Track best (cost_tenths, hops) per (node, hops_used) when hop cap matters;
+    // since hop cap <= 64 and all edge weights >= 0, dominating on (node) works when
+    // hops <= cap_hops, and we also preserve pareto-best by hops if a shorter-hop path exists.
+    let mut dist: BTreeMap<(String, usize), u64> = BTreeMap::new();
+    let mut best_overall: BTreeMap<String, u64> = BTreeMap::new();
+    let mut prev: BTreeMap<(String, usize), (String, usize, String, f64)> = BTreeMap::new();
+    let mut heap = BinaryHeap::new();
+
+    dist.insert((src.to_string(), 0), 0);
+    best_overall.insert(src.to_string(), 0);
+    heap.push(DijkstraState {
+        cost_tenths: 0,
+        hops: 0,
+        node: src.to_string(),
+    });
+
+    while let Some(DijkstraState {
+        cost_tenths,
+        hops,
+        node,
+    }) = heap.pop()
+    {
+        if node == dst && hops >= 1 {
+            // Reconstruct path
+            let mut steps = Vec::with_capacity(hops);
+            let mut cur_node = node;
+            let mut cur_hops = hops;
+            while cur_hops > 0 {
+                let (p_node, p_hops, host, rtt_ms) = prev.get(&(cur_node.clone(), cur_hops))?;
+                steps.push(RouteStep {
+                    alias: cur_node,
+                    host: host.clone(),
+                    rtt_ms: *rtt_ms,
+                });
+                cur_node = p_node.clone();
+                cur_hops = *p_hops;
+            }
+            steps.reverse();
+            return Some(Route {
+                target: dst.to_string(),
+                steps,
+                total_rtt_ms: (cost_tenths as f64) / 10.0,
+            });
+        }
+
+        if let Some(&recorded) = dist.get(&(node.clone(), hops))
+            && cost_tenths > recorded
+        {
+            continue;
+        }
+        if hops >= cap_hops {
+            continue;
+        }
+
+        let Some(edges) = adj.get(node.as_str()) else {
+            continue;
+        };
+        for e in edges {
+            let next_hops = hops + 1;
+            let next_cost = cost_tenths.saturating_add(rtt_to_tenths(e.rtt_ms));
+            // Prune strictly dominated states: if we already reached e.to with <= next_cost
+            // in <= next_hops, this state cannot improve any valid path.
+            if let Some(&any_best) = best_overall.get(&e.to)
+                && next_cost >= any_best
+                && (1..=next_hops).any(|h| {
+                    dist.get(&(e.to.clone(), h))
+                        .is_some_and(|&c| c <= next_cost)
+                })
+            {
+                continue;
+            }
+            let key = (e.to.clone(), next_hops);
+            let is_better = dist.get(&key).is_none_or(|&old| next_cost < old);
+            if is_better {
+                dist.insert(key.clone(), next_cost);
+                let overall = best_overall.entry(e.to.clone()).or_insert(u64::MAX);
+                if next_cost < *overall {
+                    *overall = next_cost;
+                }
+                prev.insert(key, (node.clone(), hops, e.host.clone(), e.rtt_ms));
+                heap.push(DijkstraState {
+                    cost_tenths: next_cost,
+                    hops: next_hops,
+                    node: e.to.clone(),
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Finds ranked shortest acyclic routes from `src` to `dst` with `1..=max_hops` hops
+/// using multigraph binary-heap Dijkstra plus single-edge exclusion for distinct alternates.
+pub fn ranked_acyclic_routes_filtered<F>(
+    graph: &EdgeGraph,
+    src: &str,
+    dst: &str,
+    max_hops: usize,
+    max_routes: usize,
+    allow_edge: F,
+) -> Vec<Route>
+where
+    F: Fn(&Edge) -> bool,
+{
+    let mut results: Vec<Route> = Vec::new();
+    let mut seen_paths: BTreeSet<Vec<(String, String)>> = BTreeSet::new();
+    let empty_excl = BTreeSet::new();
+
+    let Some(best) = dijkstra_route_filtered(graph, src, dst, max_hops, &empty_excl, &allow_edge)
+    else {
+        return results;
+    };
+    let sig: Vec<(String, String)> = best
+        .steps
+        .iter()
+        .map(|s| (s.alias.clone(), s.host.clone()))
+        .collect();
+    seen_paths.insert(sig);
+    results.push(best.clone());
+
+    if max_routes <= 1 {
+        return results;
+    }
+
+    // Generate distinct alternates by excluding each directed edge of the best route one at a time
+    let mut prev_node = src.to_string();
+    let mut candidates = Vec::new();
+    for step in &best.steps {
+        let mut excl = BTreeSet::new();
+        excl.insert((prev_node.clone(), step.alias.clone(), step.host.clone()));
+        if let Some(alt) = dijkstra_route_filtered(graph, src, dst, max_hops, &excl, &allow_edge) {
+            let alt_sig: Vec<(String, String)> = alt
+                .steps
+                .iter()
+                .map(|s| (s.alias.clone(), s.host.clone()))
+                .collect();
+            if seen_paths.insert(alt_sig) {
+                candidates.push(alt);
+            }
+        }
+        prev_node = step.alias.clone();
+    }
+
+    candidates.sort_by(|a, b| {
+        a.total_rtt_ms
+            .total_cmp(&b.total_rtt_ms)
+            .then_with(|| a.hop_count().cmp(&b.hop_count()))
+    });
+    results.extend(candidates.into_iter().take(max_routes.saturating_sub(1)));
+    results
+}
+
+/// Finds ranked shortest routes across the multigraph (up to 64 hops, no parallel-edge collapse).
 pub fn ranked_acyclic_routes(
     graph: &EdgeGraph,
     src: &str,
     dst: &str,
     max_hops: usize,
 ) -> Vec<Route> {
-    // Collapse parallel edges between the same (from, to) to the lowest-RTT host
-    let mut adj: BTreeMap<&str, BTreeMap<&str, (&str, f64)>> = BTreeMap::new();
-    for e in &graph.edges {
-        let entry = adj.entry(e.from.as_str()).or_default();
-        let replace = entry
-            .get(e.to.as_str())
-            .is_none_or(|(_, rtt)| e.rtt_ms < *rtt);
-        if replace {
-            entry.insert(e.to.as_str(), (e.host.as_str(), e.rtt_ms));
-        }
-    }
-
-    let mut results = Vec::new();
-    let mut visited = BTreeSet::new();
-    visited.insert(src.to_string());
-    let mut path = Vec::new();
-
-    dfs_routes(
-        &adj,
-        src,
-        dst,
-        max_hops.clamp(1, 4),
-        &mut visited,
-        &mut path,
-        0.0,
-        &mut results,
-    );
-
-    results.sort_by(|a, b| {
-        a.total_rtt_ms
-            .total_cmp(&b.total_rtt_ms)
-            .then_with(|| a.hop_count().cmp(&b.hop_count()))
-    });
-    results
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dfs_routes(
-    adj: &BTreeMap<&str, BTreeMap<&str, (&str, f64)>>,
-    cur: &str,
-    dst: &str,
-    remaining_hops: usize,
-    visited: &mut BTreeSet<String>,
-    path: &mut Vec<RouteStep>,
-    acc_rtt: f64,
-    out: &mut Vec<Route>,
-) {
-    if remaining_hops == 0 {
-        return;
-    }
-    let Some(neighbors) = adj.get(cur) else {
-        return;
-    };
-    for (&next, &(host, rtt_ms)) in neighbors {
-        if visited.contains(next) {
-            continue;
-        }
-        let step = RouteStep {
-            alias: next.to_string(),
-            host: host.to_string(),
-            rtt_ms,
-        };
-        let next_rtt = acc_rtt + rtt_ms;
-        path.push(step);
-
-        if next == dst {
-            out.push(Route {
-                target: dst.to_string(),
-                steps: path.clone(),
-                total_rtt_ms: (next_rtt * 10.0).round() / 10.0,
-            });
-        } else if remaining_hops > 1 {
-            visited.insert(next.to_string());
-            dfs_routes(
-                adj,
-                next,
-                dst,
-                remaining_hops - 1,
-                visited,
-                path,
-                next_rtt,
-                out,
-            );
-            visited.remove(next);
-        }
-
-        path.pop();
-    }
+    ranked_acyclic_routes_filtered(graph, src, dst, max_hops, 4, |_| true)
 }
 
 pub fn save_graph_cache(graph: &EdgeGraph) -> Result<()> {

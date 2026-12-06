@@ -1533,7 +1533,55 @@ fn post_json_bearer(url: &str, token: &str, payload: &serde_json::Value) -> Resu
     post_raw_json_bearer(url, token, &body)
 }
 
+struct EphemeralCurlConfig {
+    path: PathBuf,
+}
+
+impl Drop for EphemeralCurlConfig {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn write_ephemeral_bearer_config(token: &str) -> Result<EphemeralCurlConfig> {
+    if token.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        bail!("bearer token contains disallowed control characters");
+    }
+    let dir = cache_dir()?.join("tmp");
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = dir.join(format!("curl-auth-{}-{nonce}.cfg", std::process::id()));
+    let mut escaped = token.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut content = format!("header = \"Authorization: Bearer {escaped}\"\n");
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&path)
+        .with_context(|| format!("failed creating curl auth config {}", path.display()))?;
+    let write_res = f.write_all(content.as_bytes());
+    zeroize::Zeroize::zeroize(&mut content);
+    zeroize::Zeroize::zeroize(&mut escaped);
+    write_res?;
+    drop(f);
+    Ok(EphemeralCurlConfig { path })
+}
+
 fn post_raw_json_bearer(url: &str, token: &str, body: &[u8]) -> Result<u16> {
+    let auth_cfg = write_ephemeral_bearer_config(token)?;
     let mut child = Command::new("curl")
         .args([
             "-sS",
@@ -1547,12 +1595,10 @@ fn post_raw_json_bearer(url: &str, token: &str, body: &[u8]) -> Result<u16> {
             "POST",
             "-H",
             "Content-Type: application/json",
-            "-H",
-            &format!("Authorization: Bearer {token}"),
-            "--data-binary",
-            "@-",
-            url,
+            "-K",
         ])
+        .arg(&auth_cfg.path)
+        .args(["--data-binary", "@-", url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
