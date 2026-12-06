@@ -4066,6 +4066,10 @@ pub fn cmd_vault_status(cfg: &HopConfig, as_json: bool) -> Result<()> {
     if as_json {
         let principia_present =
             has_secret_metadata(PRINCIPIA_VMK_SERVICE, PRINCIPIA_VMK_ACCOUNT).unwrap_or(false);
+        #[cfg(target_os = "macos")]
+        let aqua_broker = Some(crate::vault_agent::probe_agent_status());
+        #[cfg(not(target_os = "macos"))]
+        let aqua_broker: Option<serde_json::Value> = None;
         let obj = serde_json::json!({
             "self": self_lbl,
             "configured_role": self_role.as_str(),
@@ -4073,6 +4077,7 @@ pub fn cmd_vault_status(cfg: &HopConfig, as_json: bool) -> Result<()> {
             "vault_id": id_opt.as_ref().map(|i| i.vault_id_hex.as_str()),
             "installation_id": id_opt.as_ref().map(|i| i.installation_id_hex.as_str()),
             "backend": backend_name(),
+            "aqua_broker": aqua_broker,
             "principia_vmk_present_locally": principia_present,
             "sync_on_write": cfg.vault.sync_on_write,
             "require_inner_mesh": cfg.vault.require_inner_mesh || cfg.security.require_inner_mesh,
@@ -4090,6 +4095,11 @@ pub fn cmd_vault_status(cfg: &HopConfig, as_json: bool) -> Result<()> {
     println!("hop vault status ({self_lbl}):");
     println!("  configured role: {}", self_role.as_str());
     println!("  secret backend:  {}", backend_name());
+    #[cfg(target_os = "macos")]
+    {
+        let agent = crate::vault_agent::probe_agent_status();
+        println!("  aqua broker:     {}", agent.summary);
+    }
     println!("  sync on write:   {}", cfg.vault.sync_on_write);
     println!(
         "  strict wg-hop:   {}",

@@ -210,8 +210,56 @@ pub fn backend_name() -> &'static str {
 mod platform {
     use super::*;
     use crate::vault_crypto::hex_encode;
+    use std::io::Read;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const SECURITY_CMD_TIMEOUT: Duration = Duration::from_secs(4);
+
+    fn wait_child_bounded(
+        mut child: std::process::Child,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let stdout_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stdout_pipe.take() {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let stderr_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stderr_pipe.take() {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if let Some(st) = child
+                .try_wait()
+                .with_context(|| format!("failed polling {label}"))?
+            {
+                break st;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                bail!("{label} timed out after {}s (possible unanswered Keychain prompt or locked Keychain)", timeout.as_secs());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let stdout = stdout_handle.join().unwrap_or_default();
+        let stderr = stderr_handle.join().unwrap_or_default();
+        Ok((status, stdout, stderr))
+    }
 
     fn local_login_keychain_path() -> Result<PathBuf> {
         let home = dirs::home_dir().context("could not resolve home directory")?;
@@ -228,7 +276,7 @@ mod platform {
         Ok(db)
     }
 
-    fn validate_kc_label(val: &str, kind: &str) -> Result<()> {
+    pub(crate) fn validate_kc_label(val: &str, kind: &str) -> Result<()> {
         if val.is_empty()
             || val.len() > 256
             || !val
@@ -240,29 +288,38 @@ mod platform {
         Ok(())
     }
 
-    /// Reads from local `login.keychain-db` via Apple-signed `/usr/bin/security` so `hop`
-    /// binary upgrades never break per-CDHash Keychain ACLs and `--from-principia` works cleanly.
-    pub fn get_secret(service: &str, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    fn is_interaction_not_allowed(status: std::process::ExitStatus, err: &str) -> bool {
+        // Apple's `security` tool returns exit code 36 (errSecInteractionNotAllowed) and may omit
+        // the text on stderr when an item exists but its secret data cannot be read non-interactively.
+        status.code() == Some(36)
+            || err.contains("User interaction is not allowed")
+            || err.contains("-25308")
+    }
+
+    /// Direct `/usr/bin/security` read against local `login.keychain-db` (never delegates to broker).
+    pub(crate) fn direct_get_secret(service: &str, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         validate_kc_label(service, "service")?;
         validate_kc_label(account, "account")?;
         let db = local_login_keychain_path()?;
-        let out = Command::new("/usr/bin/security")
+        let child = Command::new("/usr/bin/security")
             .args(["find-generic-password", "-s", service, "-a", account, "-w"])
             .arg(&db)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .spawn()
             .context("failed invoking /usr/bin/security to read local Login Keychain")?;
-        if out.status.success() {
-            Ok(Some(Zeroizing::new(out.stdout)))
+        let (status, stdout, stderr) =
+            wait_child_bounded(child, SECURITY_CMD_TIMEOUT, "/usr/bin/security find-generic-password")?;
+        if status.success() {
+            Ok(Some(Zeroizing::new(stdout)))
         } else {
-            let err = String::from_utf8_lossy(&out.stderr);
-            if err.contains("could not be found") {
+            let err = String::from_utf8_lossy(&stderr);
+            if status.code() == Some(44) || err.contains("could not be found") {
                 Ok(None)
-            } else if err.contains("User interaction is not allowed") || err.contains("-25308") {
+            } else if is_interaction_not_allowed(status, &err) {
                 bail!(
-                    "macOS Login Keychain is locked or denied non-interactive access for '{service}/{account}' (unlock Login Keychain first)"
+                    "macOS Login Keychain is locked or denied non-interactive access for '{service}/{account}' (unlock Login Keychain or run `hop vault agent install`)"
                 );
             } else {
                 bail!(
@@ -273,9 +330,8 @@ mod platform {
         }
     }
 
-    /// Writes to local `login.keychain-db` via `/usr/bin/security -i` with `-X <hex>` over stdin
-    /// (zero secret exposure in CLI argv / `ps`, Apple-signed stable ACL across `hop` rebuilds).
-    pub fn set_secret(service: &str, account: &str, secret: &[u8]) -> Result<()> {
+    /// Direct `/usr/bin/security -i` write against local `login.keychain-db` (never delegates to broker).
+    pub(crate) fn direct_set_secret(service: &str, account: &str, secret: &[u8]) -> Result<()> {
         validate_kc_label(service, "service")?;
         validate_kc_label(account, "account")?;
         let db = local_login_keychain_path()?;
@@ -302,14 +358,13 @@ mod platform {
                 .write_all(stdin_cmd.as_bytes())
                 .context("failed piping Keychain command to /usr/bin/security -i")?;
         }
-        let out = child
-            .wait_with_output()
-            .context("failed waiting for /usr/bin/security -i")?;
-        let err = String::from_utf8_lossy(&out.stderr);
-        if !out.status.success() || err.contains("returned -") {
-            if err.contains("User interaction is not allowed") || err.contains("-25308") {
+        let (status, _stdout, stderr) =
+            wait_child_bounded(child, SECURITY_CMD_TIMEOUT, "/usr/bin/security -i")?;
+        let err = String::from_utf8_lossy(&stderr);
+        if !status.success() || err.contains("returned -") {
+            if is_interaction_not_allowed(status, &err) {
                 bail!(
-                    "macOS Login Keychain is locked or denied non-interactive write for '{service}/{account}' (unlock Login Keychain first)"
+                    "macOS Login Keychain is locked or denied non-interactive write for '{service}/{account}' (unlock Login Keychain or run `hop vault agent install`)"
                 );
             }
             bail!(
@@ -318,6 +373,59 @@ mod platform {
             );
         }
         Ok(())
+    }
+
+    fn should_try_aqua_broker(service: &str, direct_err: &anyhow::Error) -> bool {
+        if !crate::vault_agent::is_broker_allowed_service(service) {
+            return false;
+        }
+        let msg = direct_err.to_string();
+        if msg.contains("locked or denied non-interactive") || msg.contains("timed out") {
+            return true;
+        }
+        // In non-Aqua SSH (`Background`) sessions, macOS `security` can return generic errors
+        // without printing errSecInteractionNotAllowed to stderr.
+        crate::vault_agent::current_launchctl_session().as_deref() != Some("Aqua")
+    }
+
+    /// Reads from local `login.keychain-db` via Apple-signed `/usr/bin/security`, transparently
+    /// delegating `hop-vault-*` keys to the local Aqua LaunchAgent broker when invoked from an
+    /// isolated macOS SSH (`Background`) audit session.
+    pub fn get_secret(service: &str, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        match direct_get_secret(service, account) {
+            Ok(v) => Ok(v),
+            Err(direct_err) => {
+                if should_try_aqua_broker(service, &direct_err) {
+                    match crate::vault_agent::broker_get_secret(service, account) {
+                        Ok(v) => return Ok(v),
+                        Err(broker_err) => {
+                            bail!("{direct_err} (Aqua broker fallback failed: {broker_err})");
+                        }
+                    }
+                }
+                Err(direct_err)
+            }
+        }
+    }
+
+    /// Writes to local `login.keychain-db` via `/usr/bin/security -i`, transparently delegating
+    /// `hop-vault-*` keys to the local Aqua LaunchAgent broker when invoked from an isolated
+    /// macOS SSH (`Background`) audit session.
+    pub fn set_secret(service: &str, account: &str, secret: &[u8]) -> Result<()> {
+        match direct_set_secret(service, account, secret) {
+            Ok(()) => Ok(()),
+            Err(direct_err) => {
+                if should_try_aqua_broker(service, &direct_err) {
+                    match crate::vault_agent::broker_set_secret(service, account, secret) {
+                        Ok(()) => return Ok(()),
+                        Err(broker_err) => {
+                            bail!("{direct_err} (Aqua broker fallback failed: {broker_err})");
+                        }
+                    }
+                }
+                Err(direct_err)
+            }
+        }
     }
 
     /// Metadata-only existence check (`security find-generic-password` WITHOUT `-w`) — never reads secret bytes.
@@ -577,6 +685,9 @@ pub fn set_secret_utf8(service: &str, account: &str, value: &str) -> Result<()> 
 }
 
 /// Metadata-only existence check that never loads secret payload bytes.
+#[cfg(target_os = "macos")]
+pub(crate) use platform::{direct_get_secret, direct_set_secret, validate_kc_label};
+
 pub fn has_secret_metadata(service: &str, account: &str) -> Result<bool> {
     platform::has_secret_metadata(service, account)
 }

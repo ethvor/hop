@@ -9,6 +9,7 @@ mod mesh_daemon;
 mod serve;
 mod ui;
 mod vault;
+mod vault_agent;
 mod vault_crypto;
 mod vault_store;
 
@@ -242,6 +243,11 @@ enum VaultAction {
     },
     /// Show local vault role, backend, causal items/conflicts, and inner/outer isolation
     Status,
+    /// Manage the macOS Aqua Keychain broker LaunchAgent (enables incoming SSH vault RPCs)
+    Agent {
+        #[command(subcommand)]
+        action: VaultAgentAction,
+    },
     /// Fixed authenticated RPC entrypoint for inner vault sync/pull/enrollment (suitable for OpenSSH forced `command=...`)
     #[command(hide = true)]
     Rpc {
@@ -250,6 +256,19 @@ enum VaultAction {
         #[arg(long)]
         role: String,
     },
+}
+
+#[derive(Subcommand)]
+enum VaultAgentAction {
+    /// Install and start the macOS Aqua Keychain broker LaunchAgent (no sudo required; works over SSH)
+    Install,
+    /// Stop and remove the macOS Aqua Keychain broker LaunchAgent
+    Uninstall,
+    /// Show whether the macOS Aqua Keychain broker is installed and responding
+    Status,
+    /// Run the foreground Aqua Keychain broker loop (invoked by launchd)
+    #[command(hide = true)]
+    Run,
 }
 
 #[derive(Subcommand)]
@@ -472,6 +491,20 @@ fn main() -> Result<()> {
         };
     }
 
+    // Dispatch `hop vault agent` BEFORE loading devices.toml so install/uninstall/run/status
+    // still work even if devices.toml is missing or damaged.
+    if let Commands::Vault {
+        action: VaultAction::Agent { action },
+    } = cli.command
+    {
+        return match action {
+            VaultAgentAction::Install => vault_agent::cmd_agent_install(),
+            VaultAgentAction::Uninstall => vault_agent::cmd_agent_uninstall(),
+            VaultAgentAction::Status => vault_agent::cmd_agent_status(cli.json),
+            VaultAgentAction::Run => vault_agent::cmd_agent_run(),
+        };
+    }
+
     let cfg = load_config()?;
 
     match cli.command {
@@ -673,6 +706,7 @@ fn main() -> Result<()> {
                 vault::cmd_vault_verify_registry(&cfg, path.as_deref())?
             }
             VaultAction::Status => vault::cmd_vault_status(&cfg, cli.json)?,
+            VaultAction::Agent { .. } => unreachable!("handled before config load"),
             VaultAction::Rpc { peer, role } => vault::cmd_vault_rpc(&cfg, &peer, &role)?,
         },
     }
