@@ -636,23 +636,38 @@ impl HopConfig {
 
     pub fn relay_aliases_for(&self, target: &str) -> Vec<String> {
         let target_is_inner = self.is_device_inner(target);
-        if self.security.require_inner_mesh && target_is_inner {
-            // Fail closed: inner nodes must never traverse outer/untrusted relays when require_inner_mesh is active.
-            return Vec::new();
-        }
+        let strict_inner = self.security.require_inner_mesh && target_is_inner;
+        let is_allowed_relay = |alias: &str| -> bool {
+            if alias == target {
+                return false;
+            }
+            if !strict_inner {
+                return true;
+            }
+            // Fail closed: under require_inner_mesh, inner targets may ONLY relay through
+            // other `inner` devices that have a valid literal `mesh_ip` (never outer relays).
+            self.is_device_inner(alias)
+                && self
+                    .devices
+                    .get(alias)
+                    .and_then(Device::clean_mesh_ip)
+                    .is_some()
+        };
         if let Some(dev) = self.devices.get(target)
             && !dev.via.is_empty()
         {
             return dev
                 .via
                 .iter()
-                .filter(|r| r.as_str() != target)
+                .filter(|r| is_allowed_relay(r.as_str()))
                 .cloned()
                 .collect();
         }
         self.devices
             .iter()
-            .filter(|(name, dev)| name.as_str() != target && dev.relay.unwrap_or(false))
+            .filter(|(name, dev)| {
+                dev.relay.unwrap_or(false) && is_allowed_relay(name.as_str())
+            })
             .map(|(name, _)| name.clone())
             .collect()
     }

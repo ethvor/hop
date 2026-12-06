@@ -1037,8 +1037,33 @@ pub(crate) fn verify_inner_mesh_active(cfg: &HopConfig, alias: &str) -> Result<(
         })?;
 
     let WgDumpResult::Available { peers, .. } = read_wg_runtime(cfg, iface) else {
+        // On macOS, wireguard-go restricts `/var/run/wireguard/utunN.sock` to `0700 root:daemon`,
+        // so unprivileged `hop` calls cannot invoke `wg show dump`. When the OS route table has
+        // ALREADY verified `target_ip -> utunN` (matching `self.mesh_ip`), allow non-root macOS
+        // callers ONLY when the hardened root-owned `com.hop.mesh.<iface>` LaunchDaemon is both
+        // installed and running (with Rosenpass when configured) and the pairwise 256-bit PSK is valid.
+        if cfg!(target_os = "macos") {
+            let daemon = probe_mesh_daemon_state(iface, cfg.mesh.rosenpass);
+            let rosenpass_ok = !cfg.mesh.rosenpass || daemon.rosenpass_installed;
+            if daemon.installed && daemon.running && rosenpass_ok {
+                let self_lbl = cfg.self_label();
+                let psk_path = mesh_psk_path(&self_lbl, alias)?;
+                let psk_raw = read_regular_utf8_once(
+                    &psk_path,
+                    &format!("pairwise 256-bit PSK for {self_lbl} <-> {alias}"),
+                )?;
+                let psk = Zeroizing::new(psk_raw.trim().to_string());
+                if !is_valid_wg_key(&psk) {
+                    bail!(
+                        "refusing connection to inner device '{alias}': malformed or all-zero pairwise PSK at {}",
+                        psk_path.display()
+                    );
+                }
+                return Ok(());
+            }
+        }
         bail!(
-            "refusing connection to inner device '{alias}': unable to read live `wg show {iface} dump` to verify peer pubkey, AllowedIPs, and 256-bit PresharedKey"
+            "refusing connection to inner device '{alias}': unable to read live `wg show {iface} dump` to verify peer pubkey, AllowedIPs, and 256-bit PresharedKey (and no active root hop mesh daemon verified)"
         );
     };
 

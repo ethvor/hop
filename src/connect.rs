@@ -279,6 +279,7 @@ fn route_is_permitted(cfg: &HopConfig, target_alias: &str, route: &Route) -> boo
         return false;
     }
     let self_lbl = cfg.self_label();
+    let strict_inner = cfg.security.require_inner_mesh && cfg.is_device_inner(target_alias);
     let allowed_relays = cfg.relay_aliases_for(target_alias);
     for (idx, step) in route.steps.iter().enumerate() {
         let Some(dev) = cfg.devices.get(&step.alias) else {
@@ -290,8 +291,15 @@ fn route_is_permitted(cfg: &HopConfig, target_alias: &str, route: &Route) -> boo
                 return false;
             }
         } else {
-            // Intermediate hop must still be a permitted relay
-            if !dev.relay.unwrap_or(false) && !allowed_relays.iter().any(|r| r == &step.alias) {
+            // Intermediate hop must still be a permitted relay.
+            // Under strict inner mesh, NEVER accept an outer `relay = true` peer from stale cache.
+            if strict_inner {
+                if !allowed_relays.iter().any(|r| r == &step.alias) {
+                    return false;
+                }
+            } else if !dev.relay.unwrap_or(false)
+                && !allowed_relays.iter().any(|r| r == &step.alias)
+            {
                 return false;
             }
         }
@@ -312,33 +320,48 @@ pub fn select_route(cfg: &HopConfig, alias: &str, direct_only: bool) -> Result<R
     let is_inner = dev.is_inner(is_self);
     let effective_hosts = dev.effective_hosts(cfg, is_self);
 
-    if is_inner && cfg.security.require_inner_mesh {
+    let strict_inner = is_inner && cfg.security.require_inner_mesh;
+    let mut direct_mesh_err: Option<anyhow::Error> = None;
+
+    if strict_inner {
         if effective_hosts.is_empty() {
             bail!(
                 "security.require_inner_mesh is enabled, but inner device '{alias}' has no valid literal `mesh_ip` configured in devices.toml"
             );
         }
-        crate::mesh::verify_inner_mesh_active(cfg, alias)?;
+        if let Err(err) = crate::mesh::verify_inner_mesh_active(cfg, alias) {
+            direct_mesh_err = Some(err);
+        }
     }
 
-    let direct_hits = probe_device_hosts(cfg, dev, is_self, DIRECT_TIMEOUT);
-    let direct_route = direct_hits.first().map(|(host, rtt)| Route {
-        target: alias.to_string(),
-        steps: vec![RouteStep {
-            alias: alias.to_string(),
-            host: host.clone(),
-            rtt_ms: *rtt,
-        }],
-        total_rtt_ms: *rtt,
-    });
+    let direct_route = if direct_mesh_err.is_none() {
+        let direct_hits = probe_device_hosts(cfg, dev, is_self, DIRECT_TIMEOUT);
+        direct_hits.first().map(|(host, rtt)| Route {
+            target: alias.to_string(),
+            steps: vec![RouteStep {
+                alias: alias.to_string(),
+                host: host.clone(),
+                rtt_ms: *rtt,
+            }],
+            total_rtt_ms: *rtt,
+        })
+    } else {
+        None
+    };
 
-    if is_inner && cfg.security.require_inner_mesh {
-        return direct_route.with_context(|| {
-            format!(
+    if strict_inner {
+        if let Some(d) = direct_route {
+            return Ok(d);
+        }
+        if direct_only {
+            if let Some(err) = direct_mesh_err {
+                return Err(err);
+            }
+            bail!(
                 "inner PSK mesh to '{alias}' ({}) is unreachable and security.require_inner_mesh=true refuses outer fallback (run `hop mesh status`)",
                 effective_hosts.join(", ")
-            )
-        });
+            );
+        }
     }
 
     if direct_only {
@@ -360,6 +383,12 @@ pub fn select_route(cfg: &HopConfig, alias: &str, direct_only: bool) -> Result<R
             .collect();
 
         for cand in multihop.into_iter().take(2) {
+            if strict_inner
+                && let Some(first) = cand.steps.first()
+                && crate::mesh::verify_inner_mesh_active(cfg, &first.alias).is_err()
+            {
+                continue;
+            }
             let worth_trying = match &direct_route {
                 None => true,
                 Some(d) => {
@@ -382,11 +411,25 @@ pub fn select_route(cfg: &HopConfig, alias: &str, direct_only: bool) -> Result<R
     }
 
     // Live 2-hop fallback when no edge cache exists yet: race configured relay peers in parallel
-    let relays = cfg.relay_aliases_for(alias);
+    let relays: Vec<String> = cfg
+        .relay_aliases_for(alias)
+        .into_iter()
+        .filter(|r| !strict_inner || crate::mesh::verify_inner_mesh_active(cfg, r).is_ok())
+        .collect();
     if !relays.is_empty()
         && let Some(route) = race_live_two_hop(cfg, alias, dev, &relays)
     {
         return Ok(route);
+    }
+
+    if strict_inner {
+        if let Some(err) = direct_mesh_err {
+            return Err(err);
+        }
+        bail!(
+            "inner PSK mesh to '{alias}' ({}) is unreachable directly or via inner mesh relays, and security.require_inner_mesh=true refuses outer fallback (run `hop mesh status`)",
+            effective_hosts.join(", ")
+        );
     }
 
     bail!("no reachable 1..={max_hops} hop route to '{alias}' (run `hop probe` to map relay edges)")
