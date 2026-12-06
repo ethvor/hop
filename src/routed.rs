@@ -1902,7 +1902,7 @@ pub fn cmd_routed_service(cfg: &HopConfig, action: &str) -> Result<()> {
                 .join(".config/systemd/user")
                 .join(ROUTED_SYSTEMD_UNIT)
         };
-        let mut sc = |args: &[&str]| -> Result<bool> {
+        let sc = |args: &[&str]| -> Result<bool> {
             let mut cmd = Command::new("systemctl");
             if !is_root {
                 cmd.arg("--user");
