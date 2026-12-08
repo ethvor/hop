@@ -1766,6 +1766,81 @@ pub fn cmd_doctor(cfg: &HopConfig, as_json: bool) -> Result<()> {
                 });
             }
         }
+
+        if !is_self && dev.wol_mac.is_none() {
+            let mesh_prefix = cfg
+                .mesh
+                .subnet
+                .split('/')
+                .next()
+                .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok())
+                .map(|ip| {
+                    let [a, b, c, _] = ip.octets();
+                    format!("{a}.{b}.{c}")
+                });
+            let has_lan_ip = dev.hosts.iter().any(|h| {
+                let Ok(ip) = h.trim().parse::<std::net::Ipv4Addr>() else {
+                    return false;
+                };
+                let [a, b, c, _] = ip.octets();
+                let is_rfc1918 =
+                    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168);
+                is_rfc1918 && mesh_prefix.as_deref() != Some(&format!("{a}.{b}.{c}"))
+            });
+            if has_lan_ip {
+                findings.push(DoctorFinding {
+                    severity: "INFO".into(),
+                    code: "HOP-WOL-UNCONFIGURED".into(),
+                    target: alias.clone(),
+                    message: format!(
+                        "LAN device '{alias}' has no `wol_mac` configured for Wake-on-LAN"
+                    ),
+                    remediation: format!("Run `hop wake --enroll {alias}` while '{alias}' is awake"),
+                });
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = fs::read_dir("/sys/class/net") {
+            let ethtool_bin = ["/usr/sbin/ethtool", "/sbin/ethtool", "ethtool"]
+                .into_iter()
+                .find(|p| *p == "ethtool" || std::path::Path::new(p).is_file())
+                .unwrap_or("ethtool");
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.join("device").exists() || p.join("wireless").is_dir() {
+                    continue;
+                }
+                let iface = entry.file_name().to_string_lossy().to_string();
+                if let Ok(out) = Command::new(ethtool_bin).arg(&iface).output()
+                    && out.status.success()
+                {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    let supports_g = text.lines().any(|l| {
+                        l.trim_start().starts_with("Supports Wake-on:")
+                            && l.split(':').nth(1).is_some_and(|v| v.contains('g'))
+                    });
+                    let armed_g = text.lines().any(|l| {
+                        l.trim_start().starts_with("Wake-on:")
+                            && l.split(':').nth(1).is_some_and(|v| v.contains('g'))
+                    });
+                    if supports_g && !armed_g {
+                        findings.push(DoctorFinding {
+                            severity: "MEDIUM".into(),
+                            code: "HOP-WOL-UNARMED".into(),
+                            target: iface.clone(),
+                            message: format!(
+                                "wired Ethernet NIC '{iface}' supports MagicPacket Wake-on-LAN but is not armed (`Wake-on: g`)"
+                            ),
+                            remediation: "Run `sudo hop wake --setup` to arm and persist Wake-on-LAN"
+                                .into(),
+                        });
+                    }
+                }
+            }
+        }
     }
 
     if as_json {

@@ -444,6 +444,21 @@ pub struct HopnetConfig {
     /// Interval in seconds between periodic snapshot pushes (clamped 30..=3600)
     #[serde(default = "default_snapshot_interval_secs")]
     pub snapshot_interval_secs: u64,
+    /// Optional HTTPS endpoint for signed Wake-on-LAN queue (`https://ethvor.net/api/hop/wake`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_url: Option<String>,
+    /// Env var holding least-privilege bearer token for `hop waked` polling/acks
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_poll_token_env: Option<String>,
+    /// File path (0600) holding least-privilege bearer token for `hop waked` polling/acks
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_poll_token_file: Option<String>,
+    /// File path (0600) holding 256-bit symmetric key for HMAC-SHA-512 dashboard wake verification
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_hmac_key_file: Option<String>,
+    /// Explicitly allow HMAC-SHA-512 dashboard-originated wake orders (default: false; ML-DSA-65 root-only)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_allow_dashboard: Option<bool>,
 }
 
 impl Default for HopnetConfig {
@@ -466,6 +481,11 @@ impl Default for HopnetConfig {
             snapshot_url: None,
             snapshot_cmd: None,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            wake_url: None,
+            wake_poll_token_env: None,
+            wake_poll_token_file: None,
+            wake_hmac_key_file: None,
+            wake_allow_dashboard: None,
         }
     }
 }
@@ -522,6 +542,22 @@ impl HopnetConfig {
         resolve_secret(
             self.push_token_env.as_deref(),
             self.push_token_file.as_deref(),
+        )
+    }
+
+    pub fn effective_wake_url(&self) -> Option<String> {
+        if let Some(u) = self.wake_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(u.trim_end_matches('/').to_string());
+        }
+        let push = self.push_url.as_deref()?.trim().trim_end_matches('/');
+        push.strip_suffix("/heartbeat")
+            .map(|prefix| format!("{prefix}/wake"))
+    }
+
+    pub fn resolve_wake_poll_token(&self) -> Option<String> {
+        resolve_secret(
+            self.wake_poll_token_env.as_deref(),
+            self.wake_poll_token_file.as_deref(),
         )
     }
 }

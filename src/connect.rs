@@ -948,35 +948,663 @@ pub fn cmd_cp(cfg: &HopConfig, src: &str, dst: &str, direct_only: bool) -> Resul
     run_interactive(cmd)
 }
 
-pub fn cmd_wake(cfg: &HopConfig, alias: &str) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerAction {
+    Shutdown,
+    Reboot,
+}
+
+pub(crate) fn validate_mac_hex(mac: &str) -> Result<String> {
+    let hex_only: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex_only.len() != 12
+        || !mac
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '-')
+    {
+        bail!("invalid MAC address '{mac}'");
+    }
+    Ok(hex_only.to_lowercase())
+}
+
+pub(crate) fn format_colon_mac(hex12: &str) -> String {
+    (0..6)
+        .map(|i| &hex12[i * 2..i * 2 + 2])
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+pub(crate) fn rfc1918_slash24_prefix(host: &str, mesh_subnet_prefix: Option<&str>) -> Option<String> {
+    let ip: std::net::Ipv4Addr = host.trim().parse().ok()?;
+    let [a, b, c, _] = ip.octets();
+    let is_rfc1918 = a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168);
+    if !is_rfc1918 {
+        return None;
+    }
+    let prefix = format!("{a}.{b}.{c}");
+    if mesh_subnet_prefix.is_some_and(|m| m == prefix) {
+        return None;
+    }
+    Some(prefix)
+}
+
+pub(crate) fn shares_lan_subnet(cfg: &HopConfig, a: &Device, b: &Device) -> bool {
+    let mesh_prefix = mesh_slash24_prefix(cfg);
+    let a_prefixes: Vec<String> = a
+        .hosts
+        .iter()
+        .filter_map(|h| rfc1918_slash24_prefix(h, mesh_prefix.as_deref()))
+        .collect();
+    if a_prefixes.is_empty() {
+        return false;
+    }
+    b.hosts.iter().any(|h| {
+        rfc1918_slash24_prefix(h, mesh_prefix.as_deref()).is_some_and(|p| a_prefixes.contains(&p))
+    })
+}
+
+fn mesh_slash24_prefix(cfg: &HopConfig) -> Option<String> {
+    let base = cfg.mesh.subnet.split('/').next()?.trim();
+    let ip: std::net::Ipv4Addr = base.parse().ok()?;
+    let [a, b, c, _] = ip.octets();
+    Some(format!("{a}.{b}.{c}"))
+}
+
+pub(crate) fn lan_broadcast_targets(cfg: &HopConfig, dev: &Device) -> Vec<String> {
+    let mesh_prefix = mesh_slash24_prefix(cfg);
+    let mut targets = vec!["255.255.255.255".to_string()];
+    for h in &dev.hosts {
+        if let Some(p) = rfc1918_slash24_prefix(h, mesh_prefix.as_deref()) {
+            let bcast = format!("{p}.255");
+            if !targets.contains(&bcast) {
+                targets.push(bcast);
+            }
+        }
+    }
+    targets
+}
+
+fn lan_peer_relays(cfg: &HopConfig, target_alias: &str, target_dev: &Device) -> Vec<String> {
+    let mesh_prefix = mesh_slash24_prefix(cfg);
+    let self_lbl = cfg.self_label();
+    let target_prefixes: Vec<String> = target_dev
+        .hosts
+        .iter()
+        .filter_map(|h| rfc1918_slash24_prefix(h, mesh_prefix.as_deref()))
+        .collect();
+
+    let mut primary_relays = Vec::new();
+    let mut other_inner = Vec::new();
+    for (alias, dev) in &cfg.devices {
+        if alias == target_alias || alias == &self_lbl {
+            continue;
+        }
+        if !dev.is_inner(false) {
+            continue;
+        }
+        let shares_lan = if target_prefixes.is_empty() {
+            dev.hosts
+                .iter()
+                .any(|h| rfc1918_slash24_prefix(h, mesh_prefix.as_deref()).is_some())
+        } else {
+            dev.hosts.iter().any(|h| {
+                rfc1918_slash24_prefix(h, mesh_prefix.as_deref())
+                    .is_some_and(|p| target_prefixes.contains(&p))
+            })
+        };
+        if !shares_lan {
+            continue;
+        }
+        if dev.relay.unwrap_or(false) {
+            primary_relays.push(alias.clone());
+        } else {
+            other_inner.push(alias.clone());
+        }
+    }
+    primary_relays.extend(other_inner);
+    primary_relays
+}
+
+pub fn cmd_wake(
+    cfg: &HopConfig,
+    alias: &str,
+    via_override: Option<&str>,
+    cloud_only: bool,
+) -> Result<()> {
     let dev = lookup(cfg, alias)?;
     let mac = dev
         .wol_mac
         .as_deref()
-        .context("device has no `wol_mac` configured in devices.toml")?;
+        .context("device has no `wol_mac` configured in devices.toml (run `hop wake --enroll <device>` while it is awake)")?;
+    let hex_only = validate_mac_hex(mac)
+        .with_context(|| format!("invalid MAC address '{mac}' for device '{alias}'"))?;
+    let bcast_targets = lan_broadcast_targets(cfg, dev);
 
-    if let Some(relay_alias) = &dev.wol_via {
-        let hex_only: String = mac
-            .chars()
-            .filter(|c| c.is_ascii_hexdigit())
-            .collect();
-        if hex_only.len() != 12
-            || !mac
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '-')
-        {
-            bail!("invalid MAC address '{mac}' for device '{alias}'");
+    if cloud_only {
+        if via_override.is_some() {
+            bail!("--cloud cannot be combined with --via");
         }
-        let remote_py = format!(
-            "python3 -c 'import socket; m=bytes.fromhex(\"{hex_only}\"); s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); s.sendto(b\"\\xff\"*6+m*16,(\"255.255.255.255\",9))'"
+        match crate::waked::enqueue_cloud_wake(cfg, alias)? {
+            crate::waked::CloudWakeOutcome::DeliveredBy(_)
+            | crate::waked::CloudWakeOutcome::QueuedUnacked => return Ok(()),
+            crate::waked::CloudWakeOutcome::NotConfigured => {
+                bail!("cloud wake queue is not configured (set `[hopnet] wake_url` / `push_url` and `push_token_file` in devices.toml)");
+            }
+        }
+    }
+
+    let mut relay_candidates: Vec<String> = Vec::new();
+    if let Some(forced) = via_override {
+        let _ = lookup(cfg, forced)?;
+        relay_candidates.push(forced.to_string());
+    } else {
+        if let Some(primary) = &dev.wol_via {
+            relay_candidates.push(primary.clone());
+        }
+        for peer in lan_peer_relays(cfg, alias, dev) {
+            if !relay_candidates.contains(&peer) {
+                relay_candidates.push(peer);
+            }
+        }
+    }
+
+    let bcast_py_list = bcast_targets
+        .iter()
+        .map(|ip| format!("\"{ip}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let remote_py = format!(
+        "python3 -c 'import socket,sys; m=bytes.fromhex(\"{hex_only}\"); pkt=b\"\\xff\"*6+m*16; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); sent=0\nfor dst in [{bcast_py_list}]:\n for port in (9,7):\n  try: s.sendto(pkt,(dst,port)); sent+=1\n  except OSError: pass\nif sent==0: sys.exit(1)'"
+    );
+
+    let mut relay_errors: Vec<String> = Vec::new();
+    let primary_via = dev.wol_via.as_deref();
+    for relay_alias in &relay_candidates {
+        match run_remote_capture(cfg, relay_alias, std::slice::from_ref(&remote_py), false) {
+            Ok(_) => {
+                if via_override.is_none()
+                    && primary_via.is_some_and(|p| p != relay_alias.as_str())
+                {
+                    println!(
+                        "Sent Wake-on-LAN packet to {alias} ({mac}) via {relay_alias} (fallback from {})",
+                        primary_via.unwrap_or_default()
+                    );
+                } else {
+                    println!("Sent Wake-on-LAN packet to {alias} ({mac}) via {relay_alias}");
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                relay_errors.push(format!("{relay_alias}: {e}"));
+            }
+        }
+    }
+
+    if via_override.is_some() {
+        bail!(
+            "failed sending Wake-on-LAN via requested relay: {}",
+            relay_errors.join("; ")
         );
-        cmd_run(cfg, relay_alias, &[remote_py], false)?;
-        println!("Sent Wake-on-LAN packet to {alias} ({mac}) via {relay_alias}");
+    }
+
+    // Fallback 2: ML-DSA-65 signed cloud wake queue (reaches any awake LAN `hop waked`, including LAN-only TrueNAS)
+    let mut cloud_queued = false;
+    match crate::waked::enqueue_cloud_wake(cfg, alias) {
+        Ok(crate::waked::CloudWakeOutcome::DeliveredBy(_)) => return Ok(()),
+        Ok(crate::waked::CloudWakeOutcome::QueuedUnacked) => {
+            cloud_queued = true;
+        }
+        Ok(crate::waked::CloudWakeOutcome::NotConfigured) => {}
+        Err(e) => {
+            eprintln!("[hop wake] cloud wake queue fallback failed: {e}");
+        }
+    }
+
+    // If cloud wake was not yet acked (e.g. caller is on LAN while relays are offline), also send local broadcast
+    if let Err(e) = send_magic_packet_targets(mac, &bcast_targets) {
+        if cloud_queued {
+            return Ok(());
+        }
+        return Err(e);
+    }
+    if relay_errors.is_empty() && !cloud_queued {
+        println!("Sent local Wake-on-LAN packet to {alias} ({mac})");
+    } else if cloud_queued {
+        println!("Also sent local Wake-on-LAN broadcast to {alias} ({mac})");
+    } else {
+        println!(
+            "Sent local Wake-on-LAN packet to {alias} ({mac}) (relays unavailable: {})",
+            relay_candidates.join(", ")
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_wake_setup() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let script = linux_wol_setup_script();
+        let status = Command::new("bash")
+            .args(["-euo", "pipefail", "-c", script])
+            .status()
+            .context("failed running Linux Wake-on-LAN setup")?;
+        if !status.success() {
+            bail!("Wake-on-LAN setup exited with {status}");
+        }
         return Ok(());
     }
 
-    send_magic_packet(mac)?;
-    println!("Sent local Wake-on-LAN packet to {alias} ({mac})");
+    #[cfg(target_os = "windows")]
+    {
+        let script = windows_wol_setup_ps();
+        let status = Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .status()
+            .context("failed running Windows Wake-on-LAN setup")?;
+        if !status.success() {
+            bail!("Windows Wake-on-LAN setup exited with {status}");
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let pmset = Command::new("pmset").args(["-g"]).output().ok();
+        let womp = pmset
+            .as_ref()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.trim_start().starts_with("womp"))
+                    .map(|l| l.trim().to_string())
+            })
+            .unwrap_or_else(|| "womp unknown".to_string());
+        println!("[hop wake] macOS Wake for Network Access: {womp}");
+        if womp.ends_with('0') {
+            println!("  Tip: enable Wake for Network Access with: sudo pmset -a womp 1");
+        }
+        if let Ok(out) = Command::new("networksetup")
+            .args(["-listallhardwareports"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut port = String::new();
+            let mut dev = String::new();
+            for line in text.lines() {
+                if let Some(p) = line.strip_prefix("Hardware Port: ") {
+                    port = p.trim().to_string();
+                } else if let Some(d) = line.strip_prefix("Device: ") {
+                    dev = d.trim().to_string();
+                } else if let Some(m) = line.strip_prefix("Ethernet Address: ") {
+                    let mac = m.trim();
+                    if mac.len() == 17 && mac.contains(':') && !port.contains("Thunderbolt Bridge") {
+                        println!("  {dev} ({port}): {mac}");
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    #[allow(unreachable_code)]
+    {
+        bail!("Wake-on-LAN setup is not implemented for this OS");
+    }
+}
+
+fn linux_wol_setup_script() -> &'static str {
+    r#"set -eo pipefail
+PRIV=""
+if [ "$(id -u)" -eq 0 ]; then
+  PRIV=""
+elif sudo -n true 2>/dev/null; then
+  PRIV="sudo -n"
+fi
+run_priv() {
+  if [ -n "$PRIV" ]; then
+    $PRIV "$@"
+  else
+    "$@"
+  fi
+}
+
+ETHTOOL="$(command -v ethtool || ([ -x /usr/sbin/ethtool ] && echo /usr/sbin/ethtool) || ([ -x /sbin/ethtool ] && echo /sbin/ethtool) || true)"
+PERSISTED="no"
+CAN_PRIV=0
+if [ "$(id -u)" -eq 0 ] || [ -n "$PRIV" ]; then
+  CAN_PRIV=1
+fi
+
+if [ -n "$ETHTOOL" ] && [ "$CAN_PRIV" -eq 1 ]; then
+  for dev in /sys/class/net/*; do
+    iface="$(basename "$dev")"
+    [ -e "$dev/device" ] && [ ! -d "$dev/wireless" ] || continue
+    run_priv "$ETHTOOL" -s "$iface" wol g 2>/dev/null || true
+  done
+  if run_priv tee /etc/udev/rules.d/81-hop-wol.rules >/dev/null 2>&1 <<'UDEVEOF'
+ACTION=="add", SUBSYSTEM=="net", ATTR{type}=="1", TEST=="device", TEST!="wireless", RUN+="/usr/sbin/ethtool -s $name wol g"
+UDEVEOF
+  then
+    run_priv udevadm control --reload-rules 2>/dev/null || true
+    if run_priv tee /usr/local/sbin/hop-arm-wol.sh >/dev/null 2>&1 <<'ARMEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+ETHTOOL="$(command -v ethtool || echo /usr/sbin/ethtool)"
+for dev in /sys/class/net/*; do
+  iface="$(basename "$dev")"
+  [[ -e "$dev/device" && ! -d "$dev/wireless" ]] || continue
+  "$ETHTOOL" -s "$iface" wol g 2>/dev/null || true
+done
+ARMEOF
+    then
+      run_priv chmod 0755 /usr/local/sbin/hop-arm-wol.sh 2>/dev/null || true
+      if [ -d /etc/systemd/system ]; then
+        run_priv tee /etc/systemd/system/hop-wol.service >/dev/null 2>&1 <<'SVCEOF' || true
+[Unit]
+Description=Arm Wake-on-LAN (MagicPacket) on all physical Ethernet NICs for hop
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hop-arm-wol.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+SVCEOF
+        run_priv systemctl daemon-reload 2>/dev/null || true
+        run_priv systemctl enable --now hop-wol.service >/dev/null 2>&1 || true
+      fi
+      PERSISTED="yes"
+    else
+      PERSISTED="udev-only"
+    fi
+  else
+    PERSISTED="ro-rootfs"
+  fi
+fi
+
+PRIMARY_MAC=""
+FALLBACK_MAC=""
+FOUND=0
+for dev in /sys/class/net/*; do
+  iface="$(basename "$dev")"
+  [ -e "$dev/device" ] && [ ! -d "$dev/wireless" ] || continue
+  FOUND=1
+  mac="$(cat "$dev/address" 2>/dev/null || true)"
+  oper="$(cat "$dev/operstate" 2>/dev/null || echo unknown)"
+  wol_state="unknown"
+  if [ -n "$ETHTOOL" ]; then
+    wol_state="$(run_priv "$ETHTOOL" "$iface" 2>/dev/null | awk -F': ' '/^[[:space:]]*Wake-on:/ {print $2; exit}' || true)"
+    [ -n "$wol_state" ] || wol_state="unknown"
+  fi
+  echo "[hop wake] ${iface} mac=${mac} state=${oper} wol=${wol_state} persisted=${PERSISTED}"
+  if [ "$oper" = "up" ] && [ -z "$PRIMARY_MAC" ] && [ -n "$mac" ]; then
+    PRIMARY_MAC="$mac"
+  fi
+  if [ -z "$FALLBACK_MAC" ] && [ -n "$mac" ]; then
+    FALLBACK_MAC="$mac"
+  fi
+done
+CHOSEN="${PRIMARY_MAC:-$FALLBACK_MAC}"
+if [ -n "$CHOSEN" ]; then
+  echo "HOP_WOL_MAC=${CHOSEN}"
+  echo "HOP_WOL_PERSISTED=${PERSISTED}"
+fi
+if [ "$FOUND" -eq 0 ]; then
+  echo "[hop wake] no physical wired Ethernet NIC found"
+elif [ "$PERSISTED" = "no" ]; then
+  echo "[hop wake] run 'sudo hop wake --setup' (with ethtool installed) to persist Wake-on-LAN across reboots"
+fi
+"#
+}
+
+fn windows_wol_setup_ps() -> &'static str {
+    r#"$ErrorActionPreference='SilentlyContinue'; $primary=''; $fallback=''; Get-NetAdapter -Physical | Where-Object { $_.MediaType -like '*802.3*' -or $_.InterfaceDescription -notmatch 'Wi-Fi|Wireless|Bluetooth|Virtual|Tailscale' } | ForEach-Object { Set-NetAdapterAdvancedProperty -Name $_.Name -RegistryKeyword '*WakeOnMagicPacket' -RegistryValue 1; Set-NetAdapterAdvancedProperty -Name $_.Name -RegistryKeyword 'S5WakeOnLan' -RegistryValue 1; Set-NetAdapterAdvancedProperty -Name $_.Name -RegistryKeyword '*WakeOnMagicPacketFromS5' -RegistryValue 1; Set-NetAdapterPowerManagement -Name $_.Name -WakeOnMagicPacket Enabled; $mac = ($_.MacAddress -replace '-',':').ToLower(); Write-Output ("[hop wake] " + $_.Name + " mac=" + $mac + " state=" + $_.Status); if ($_.Status -eq 'Up' -and -not $primary) { $primary = $mac }; if (-not $fallback) { $fallback = $mac } }; $chosen = if ($primary) { $primary } else { $fallback }; if ($chosen) { Write-Output ("HOP_WOL_MAC=" + $chosen); Write-Output "HOP_WOL_PERSISTED=yes" }"#
+}
+
+pub fn cmd_wake_enroll(cfg: &HopConfig, alias: &str, via_override: Option<&str>) -> Result<()> {
+    let dev = lookup(cfg, alias)?;
+    if alias == cfg.self_label() {
+        return cmd_wake_setup();
+    }
+    if let Some(v) = via_override {
+        let _ = lookup(cfg, v)?;
+    }
+
+    let os_probe = run_remote_capture(cfg, alias, &["uname -s".to_string()], false)
+        .ok()
+        .map(|s| s.trim().to_string());
+
+    let out = match os_probe.as_deref() {
+        Some("Linux") => {
+            let cmd = format!(
+                "bash --noprofile --norc -eo pipefail -c {}",
+                sh_quote(linux_wol_setup_script())
+            );
+            run_remote_capture(cfg, alias, &[cmd], false)?
+        }
+        Some("Darwin") => {
+            bail!("'{alias}' is macOS; macOS Wake for Network Access uses `sudo pmset -a womp 1` locally")
+        }
+        _ => {
+            let ps_cmd = format!(
+                "powershell -NoProfile -ExecutionPolicy Bypass -Command \"{}\"",
+                windows_wol_setup_ps().replace('"', "\\\"")
+            );
+            run_remote_capture(cfg, alias, &[ps_cmd], false)?
+        }
+    };
+
+    let mut discovered_mac: Option<String> = None;
+    let mut persisted = String::from("no");
+    for line in out.lines() {
+        if let Some(m) = line.strip_prefix("HOP_WOL_MAC=") {
+            let hex = validate_mac_hex(m.trim())?;
+            discovered_mac = Some(format_colon_mac(&hex));
+        } else if let Some(p) = line.strip_prefix("HOP_WOL_PERSISTED=") {
+            persisted = p.trim().to_string();
+        } else if !line.trim().is_empty() {
+            println!("{line}");
+        }
+    }
+
+    let mac = discovered_mac.with_context(|| {
+        format!("could not detect a physical wired Ethernet MAC on '{alias}'")
+    })?;
+
+    let chosen_via = via_override
+        .map(str::to_string)
+        .or_else(|| dev.wol_via.clone())
+        .or_else(|| lan_peer_relays(cfg, alias, dev).into_iter().next());
+
+    upsert_device_wol_in_config(alias, &mac, chosen_via.as_deref())?;
+    let persist_note = match persisted.as_str() {
+        "yes" => "yes",
+        "ro-rootfs" => "ro-rootfs (appliance)",
+        "udev-only" => "udev-only",
+        _ => "no (run `sudo hop wake --setup` on target)",
+    };
+    println!(
+        "Enrolled Wake-on-LAN for {alias}: wol_mac = \"{mac}\"{} (persisted={persist_note})",
+        chosen_via
+            .as_deref()
+            .map(|v| format!(", wol_via = \"{v}\""))
+            .unwrap_or_default(),
+    );
+    Ok(())
+}
+
+fn upsert_device_wol_in_config(alias: &str, mac: &str, wol_via: Option<&str>) -> Result<()> {
+    let cfg_path = crate::config::config_path()?;
+    if cfg_path.symlink_metadata()?.file_type().is_symlink() {
+        bail!(
+            "refusing to modify symlinked devices.toml at {}",
+            cfg_path.display()
+        );
+    }
+    let raw = std::fs::read_to_string(&cfg_path)
+        .with_context(|| format!("failed reading {}", cfg_path.display()))?;
+    let header = format!("[devices.{alias}]");
+    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+
+    let Some(start_idx) = lines.iter().position(|l| l.trim() == header) else {
+        bail!("section `{header}` not found in {}", cfg_path.display());
+    };
+    let end_idx = lines
+        .iter()
+        .enumerate()
+        .skip(start_idx + 1)
+        .find(|(_, l)| {
+            let t = l.trim();
+            t.starts_with('[') && t.ends_with(']')
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(lines.len());
+
+    let mut mac_idx = None;
+    let mut via_idx = None;
+    for (i, line) in lines.iter().enumerate().take(end_idx).skip(start_idx + 1) {
+        let t = line.trim_start();
+        if t.starts_with("wol_mac") && t.contains('=') {
+            mac_idx = Some(i);
+        } else if t.starts_with("wol_via") && t.contains('=') {
+            via_idx = Some(i);
+        }
+    }
+
+    let mac_line = format!("wol_mac = \"{mac}\"");
+    if let Some(i) = mac_idx {
+        lines[i] = mac_line;
+    } else {
+        let insert_at = via_idx.unwrap_or(end_idx);
+        lines.insert(insert_at, mac_line);
+        if let Some(v) = via_idx.as_mut()
+            && *v >= insert_at
+        {
+            *v += 1;
+        }
+        mac_idx = Some(insert_at);
+    }
+
+    if let Some(via) = wol_via {
+        let via_line = format!("wol_via = \"{via}\"");
+        if let Some(i) = via_idx {
+            lines[i] = via_line;
+        } else {
+            let insert_at = mac_idx.map(|i| i + 1).unwrap_or(end_idx);
+            lines.insert(insert_at, via_line);
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if raw.ends_with('\n') || !out.ends_with('\n') {
+        out.push('\n');
+    }
+
+    // Validate resulting TOML parses cleanly before replacing devices.toml
+    let _: HopConfig =
+        toml::from_str(&out).context("updated devices.toml failed validation; aborting write")?;
+
+    let parent = cfg_path
+        .parent()
+        .context("devices.toml has no parent directory")?;
+    let tmp_path = parent.join(format!(".devices.toml.tmp.{}", std::process::id()));
+    std::fs::write(&tmp_path, &out)
+        .with_context(|| format!("failed writing temp config {}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, &cfg_path)
+        .with_context(|| format!("failed replacing {}", cfg_path.display()))?;
+    Ok(())
+}
+
+pub fn cmd_power(
+    cfg: &HopConfig,
+    alias: &str,
+    action: PowerAction,
+    delay_mins: u32,
+    force: bool,
+) -> Result<()> {
+    let dev = lookup(cfg, alias)?;
+    let verb = match action {
+        PowerAction::Shutdown => "shutdown",
+        PowerAction::Reboot => "reboot",
+    };
+    if alias == cfg.self_label() && !force {
+        bail!("refusing to {verb} local device '{alias}' without --force");
+    }
+
+    let os_probe = run_remote_capture(cfg, alias, &["uname -s".to_string()], false)
+        .ok()
+        .map(|s| s.trim().to_string());
+
+    match os_probe.as_deref() {
+        Some("Linux") => {
+            let flag = match action {
+                PowerAction::Shutdown => "-h",
+                PowerAction::Reboot => "-r",
+            };
+            let fallback = match action {
+                PowerAction::Shutdown => "/usr/bin/systemctl poweroff",
+                PowerAction::Reboot => "/usr/bin/systemctl reboot",
+            };
+            let sudo_check = format!(
+                "if [ \"$(id -u)\" -eq 0 ]; then P=\"\"; \
+                 elif sudo -n true 2>/dev/null || sudo -nl /usr/sbin/shutdown >/dev/null 2>&1 || sudo -nl /sbin/shutdown >/dev/null 2>&1 || sudo -nl {fallback} >/dev/null 2>&1; then P=\"sudo -n\"; \
+                 else echo \"passwordless sudo required for {verb}\" >&2; exit 1; fi"
+            );
+            let remote_cmd = if delay_mins > 0 {
+                format!("sh -c '{sudo_check}; $P /usr/sbin/shutdown {flag} +{delay_mins}'")
+            } else {
+                format!(
+                    "sh -c '{sudo_check}; nohup sh -c \"sleep 1; $P /usr/sbin/shutdown {flag} now 2>/dev/null || $P {fallback}\" >/dev/null 2>&1 </dev/null &'"
+                )
+            };
+            run_remote_capture(cfg, alias, &[remote_cmd], false)?;
+        }
+        Some("Darwin") => {
+            let flag = match action {
+                PowerAction::Shutdown => "-h",
+                PowerAction::Reboot => "-r",
+            };
+            let sudo_check = format!(
+                "sudo -n true 2>/dev/null || sudo -nl /sbin/shutdown >/dev/null 2>&1 || {{ echo \"passwordless sudo required for {verb}\" >&2; exit 1; }}"
+            );
+            let remote_cmd = if delay_mins > 0 {
+                format!("sh -c '{sudo_check}; sudo -n /sbin/shutdown {flag} +{delay_mins}'")
+            } else {
+                format!(
+                    "sh -c '{sudo_check}; nohup sh -c \"sleep 1; sudo -n /sbin/shutdown {flag} now\" >/dev/null 2>&1 </dev/null &'"
+                )
+            };
+            run_remote_capture(cfg, alias, &[remote_cmd], false)?;
+        }
+        _ => {
+            let flag = match action {
+                PowerAction::Shutdown => "/s",
+                PowerAction::Reboot => "/r",
+            };
+            let delay_secs = if delay_mins == 0 { 1 } else { delay_mins * 60 };
+            let remote_cmd = format!("shutdown.exe {flag} /f /t {delay_secs}");
+            run_remote_capture(cfg, alias, &[remote_cmd], false)?;
+        }
+    }
+
+    let timing = if delay_mins == 0 {
+        "now".to_string()
+    } else {
+        format!("in {delay_mins} min")
+    };
+    match action {
+        PowerAction::Shutdown => {
+            println!("Shutting down {alias} ({timing})");
+            if dev.wol_mac.is_some() {
+                println!("  Wake later with: hop wake {alias}");
+            }
+        }
+        PowerAction::Reboot => {
+            println!("Rebooting {alias} ({timing})");
+        }
+    }
     Ok(())
 }
 
@@ -1153,11 +1781,8 @@ pub(crate) fn command_exists(bin: &str) -> bool {
     false
 }
 
-fn send_magic_packet(mac_str: &str) -> Result<()> {
-    let clean: String = mac_str.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-    if clean.len() != 12 {
-        bail!("invalid MAC address '{mac_str}'");
-    }
+pub(crate) fn send_magic_packet_targets(mac_str: &str, targets: &[String]) -> Result<()> {
+    let clean = validate_mac_hex(mac_str)?;
     let mut mac = [0u8; 6];
     for i in 0..6 {
         mac[i] = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16)?;
@@ -1169,6 +1794,21 @@ fn send_magic_packet(mac_str: &str) -> Result<()> {
     }
     let sock = UdpSocket::bind("0.0.0.0:0")?;
     sock.set_broadcast(true)?;
-    sock.send_to(&packet, "255.255.255.255:9")?;
+    let mut sent = 0usize;
+    let mut last_err = None;
+    for dst in targets {
+        for port in [9u16, 7u16] {
+            match sock.send_to(&packet, format!("{dst}:{port}")) {
+                Ok(_) => sent += 1,
+                Err(e) => last_err = Some(e),
+            }
+        }
+    }
+    if sent == 0 {
+        if let Some(e) = last_err {
+            return Err(e.into());
+        }
+        bail!("no Wake-on-LAN broadcast targets available");
+    }
     Ok(())
 }

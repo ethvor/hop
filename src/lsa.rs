@@ -285,7 +285,7 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn load_local_signing_key() -> Result<(ml_dsa_65::PrivateKey, String)> {
+pub(crate) fn load_local_signing_key() -> Result<(ml_dsa_65::PrivateKey, String)> {
     let priv_path = lsa_privkey_path()?;
     let pub_path = lsa_pubkey_path()?;
     let sk_b64 = Zeroizing::new(

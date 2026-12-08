@@ -10,13 +10,15 @@ mod mesh;
 mod mesh_daemon;
 mod routed;
 mod serve;
+mod setup;
 mod ui;
 mod vault;
 mod vault_agent;
 mod vault_crypto;
 mod vault_store;
+mod waked;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::config::{load_config, load_config_for_mesh_daemon};
@@ -123,8 +125,56 @@ enum Commands {
         #[command(subcommand)]
         action: Option<ServeAction>,
     },
-    /// Send Wake-on-LAN locally or via a configured LAN relay
-    Wake { device: String },
+    /// Run unified, idempotent machine setup (bin, wol, power, mesh, routed, waked) — all at once or `--only <list>`
+    Setup {
+        /// Run only specific setup component(s) (comma-separated or repeated: bin, wol, power, mesh, routed, waked)
+        #[arg(long, value_enum, value_delimiter = ',')]
+        only: Vec<setup::SetupComponent>,
+    },
+    /// Send Wake-on-LAN (SSH relay -> signed cloud wake queue -> local), or arm/enroll WoL (`--setup`, `--enroll`)
+    Wake {
+        /// Target device alias (required unless `--setup` is used)
+        device: Option<String>,
+        /// Override relay alias for sending the magic packet
+        #[arg(long)]
+        via: Option<String>,
+        /// Skip SSH relays and enqueue an ML-DSA-65 signed wake directly to `[hopnet] wake_url`
+        #[arg(long)]
+        cloud: bool,
+        /// Arm persistent Wake-on-LAN on this local machine and print its wired MAC(s)
+        #[arg(long)]
+        setup: bool,
+        /// Remotely arm persistent Wake-on-LAN on `<device>` and save `wol_mac` / `wol_via` to devices.toml
+        #[arg(long)]
+        enroll: bool,
+    },
+    /// Non-code-executing outbound signed Wake-on-LAN poller daemon (for LAN relays including TrueNAS)
+    Waked {
+        #[command(subcommand)]
+        action: WakedAction,
+    },
+    /// Gracefully shut down a remote device over hop (Linux, macOS, Windows)
+    Shutdown {
+        /// Target device alias
+        device: String,
+        /// Delay shutdown by N minutes (default: immediate)
+        #[arg(long, default_value_t = 0)]
+        delay: u32,
+        /// Allow targeting the local device (`self_name`)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Reboot a remote device over hop (Linux, macOS, Windows)
+    Reboot {
+        /// Target device alias
+        device: String,
+        /// Delay reboot by N minutes (default: immediate)
+        #[arg(long, default_value_t = 0)]
+        delay: u32,
+        /// Allow targeting the local device (`self_name`)
+        #[arg(long)]
+        force: bool,
+    },
     /// Run a configured dual-boot/power target (e.g. `hop boot <device> <target>`)
     Boot { device: String, target: String },
     /// Inspect or stream the live weighted multigraph topology (hop.topology/v2)
@@ -561,6 +611,34 @@ enum CarrierAction {
 }
 
 #[derive(Subcommand)]
+enum WakedAction {
+    /// Run the outbound signed Wake-on-LAN poller loop in the foreground
+    Run {
+        /// Poll interval in seconds (2..=60, default 5)
+        #[arg(long, default_value_t = 5)]
+        interval: u64,
+        /// Poll once and exit (useful for testing or cron)
+        #[arg(long)]
+        once: bool,
+        /// Allow http://127.0.0.1:<port> for local testing only
+        #[arg(long, hide = true)]
+        allow_insecure_http: bool,
+    },
+    /// Install and start the hardened user service for `hop waked`
+    Install,
+    /// Stop and remove the user service for `hop waked`
+    Uninstall,
+    /// Show `hop waked` service status
+    Status,
+    /// Generate a 256-bit symmetric key for optional HMAC-SHA-512 dashboard wakes
+    KeygenHmac {
+        /// Overwrite existing `~/.config/hop/wake-hmac.key`
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum DaemonAction {
     /// Install and start the user-level `hop serve watch` background service
     Install {
@@ -590,6 +668,14 @@ fn main() -> Result<()> {
             MeshDaemonAction::Uninstall => mesh_daemon::cmd_mesh_daemon_uninstall(&cfg),
             MeshDaemonAction::Status => mesh_daemon::cmd_mesh_daemon_status(&cfg, cli.json),
         };
+    }
+
+    // Allow `hop setup` and `hop wake --setup` before devices.toml exists (e.g. fresh machine install).
+    if let Commands::Setup { only } = cli.command {
+        return setup::cmd_setup(&only);
+    }
+    if let Commands::Wake { setup: true, .. } = cli.command {
+        return connect::cmd_wake_setup();
     }
 
     // Dispatch `hop vault agent` BEFORE loading devices.toml so install/uninstall/run/status
@@ -739,7 +825,49 @@ fn main() -> Result<()> {
                 serve::cmd_serve_rm(&cfg, &name, device.as_deref())?
             }
         },
-        Commands::Wake { device } => connect::cmd_wake(&cfg, &device)?,
+        Commands::Setup { .. } => unreachable!("handled before config load"),
+        Commands::Wake {
+            device,
+            via,
+            cloud,
+            setup,
+            enroll,
+        } => {
+            if setup {
+                connect::cmd_wake_setup()?;
+            } else if enroll {
+                let target = device
+                    .as_deref()
+                    .context("missing <DEVICE> for `hop wake --enroll <device>`")?;
+                connect::cmd_wake_enroll(&cfg, target, via.as_deref())?;
+            } else {
+                let target = device
+                    .as_deref()
+                    .context("missing <DEVICE> (pass `<device>`, `--setup`, or `--enroll <device>`)")?;
+                connect::cmd_wake(&cfg, target, via.as_deref(), cloud)?;
+            }
+        }
+        Commands::Waked { action } => match action {
+            WakedAction::Run {
+                interval,
+                once,
+                allow_insecure_http,
+            } => waked::cmd_waked_run(&cfg, interval, once, allow_insecure_http)?,
+            WakedAction::Install => waked::cmd_waked_service(&cfg, "install")?,
+            WakedAction::Uninstall => waked::cmd_waked_service(&cfg, "uninstall")?,
+            WakedAction::Status => waked::cmd_waked_service(&cfg, "status")?,
+            WakedAction::KeygenHmac { force } => waked::cmd_waked_keygen_hmac(force)?,
+        },
+        Commands::Shutdown {
+            device,
+            delay,
+            force,
+        } => connect::cmd_power(&cfg, &device, connect::PowerAction::Shutdown, delay, force)?,
+        Commands::Reboot {
+            device,
+            delay,
+            force,
+        } => connect::cmd_power(&cfg, &device, connect::PowerAction::Reboot, delay, force)?,
         Commands::Boot { device, target } => connect::cmd_boot(&cfg, &device, &target)?,
         Commands::Graph { watch, redacted } => {
             routed::cmd_graph(&cfg, cli.json, watch, redacted)?
